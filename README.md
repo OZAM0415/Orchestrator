@@ -2,9 +2,25 @@
 
 Orchestrator는 오래 걸리는 작업을 접수하고, 워커가 수행한 각 실행의 결과를 기록하는 Go 기반 작업 관리 시스템이다. 첫 적용 대상은 텍스트 생성이다. 호출자는 추론이 끝날 때까지 HTTP 연결을 유지할 필요 없이 Job ID로 진행 상황과 결과를 조회한다.
 
-이 문서는 목표 설계를 설명한다. 현재 저장소에는 Go 모듈이 정의되어 있으며, 첫 구현 범위는 Manager 한 대와 단일 슬롯 Agent 한 대에서 `ai.text.generate` 작업을 끝까지 처리하는 것이다.
+현재 Manager의 HTTP 진입점과 `GET /healthz`를 구현했다. 첫 구현 목표는 Manager 한 대와 단일 슬롯 Agent 한 대에서 `ai.text.generate` 작업을 끝까지 처리하는 것이다.
 
 주요 결정의 배경과 검증 기준은 [아키텍처 결정 기록(ADR)](docs/adr/README.md)에서 확인할 수 있다.
+
+## 로컬 실행
+
+Go 1.24 이상에서 Manager를 실행한다.
+
+```bash
+go run ./cmd/manager
+```
+
+다른 터미널에서 생존 상태를 확인한다.
+
+```bash
+curl -fsS http://127.0.0.1:8080/healthz
+```
+
+서버는 HTTP 200과 `{"status":"ok"}`를 반환한다. 수신 주소는 `go run ./cmd/manager -listen 127.0.0.1:8081`처럼 변경할 수 있다.
 
 ## 시스템 구성
 
