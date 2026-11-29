@@ -2,11 +2,12 @@ package main
 
 import (
 	"flag"
-	"io"
 	"log"
 	"net"
 	"net/http"
 	"time"
+
+	"github.com/OZAM0415/Orchestrator/internal/healthz"
 )
 
 func main() {
@@ -30,9 +31,6 @@ func main() {
 
 func newHandler() http.Handler {
 	mux := http.NewServeMux()
-	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = io.WriteString(w, `{"status":"ok"}`+"\n")
-	})
+	mux.HandleFunc("GET /healthz", healthz.Handler)
 	return mux
 }
