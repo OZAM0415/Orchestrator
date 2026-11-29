@@ -1,0 +1,32 @@
+# ==================================================
+# Orchestrator - Codex Project Configuration
+# ==================================================
+
+# Sandbox and approval
+sandbox_mode = "workspace-write"
+approval_policy = "on-request"
+
+
+# ==================================================
+# Filesystem and Network
+# ==================================================
+
+[sandbox_workspace_write]
+network_access = false
+writable_roots = []
+exclude_tmpdir_env_var = false
+exclude_slash_tmp = false
+
+
+# ==================================================
+# Shell Environment
+# ==================================================
+
+[shell_environment_policy]
+inherit = "all"
+ignore_default_excludes = false
+
+[shell_environment_policy.filters]
+"*PASSWORD*" = "exclude"
+"*PASSWD*" = "exclude"
+"*CREDENTIAL*" = "exclude"
