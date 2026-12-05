@@ -6,12 +6,16 @@ import (
 	"io"
 	"net"
 	"time"
+
+	"github.com/OZAM0415/Orchestrator/internal/logging"
 )
 
 type config struct {
 	ListenAddress     string
 	ReadHeaderTimeout time.Duration
 	ShutdownTimeout   time.Duration
+	LogLevel          string
+	LogFormat         string
 }
 
 func parseConfig(program string, args []string, output io.Writer) (config, error) {
@@ -19,10 +23,14 @@ func parseConfig(program string, args []string, output io.Writer) (config, error
 		ListenAddress:     "127.0.0.1:8080",
 		ReadHeaderTimeout: 5 * time.Second,
 		ShutdownTimeout:   10 * time.Second,
+		LogLevel:          logging.DefaultLevel,
+		LogFormat:         logging.DefaultFormat,
 	}
 	flags := flag.NewFlagSet(program, flag.ContinueOnError)
 	flags.SetOutput(output)
 	flags.StringVar(&cfg.ListenAddress, "listen", cfg.ListenAddress, "Manager HTTP listen address")
+	flags.StringVar(&cfg.LogLevel, "log-level", cfg.LogLevel, "Minimum log level: debug, info, warn, or error")
+	flags.StringVar(&cfg.LogFormat, "log-format", cfg.LogFormat, "Log output format: text or json")
 	if err := flags.Parse(args); err != nil {
 		return config{}, err
 	}

@@ -1,12 +1,16 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -80,9 +84,11 @@ func TestServeShutdown(t *testing.T) {
 			}
 			t.Cleanup(func() { _ = server.Close() })
 
+			var logs bytes.Buffer
+			logger := slog.New(slog.NewJSONHandler(&logs, nil)).With("component", "manager")
 			serveDone := make(chan error, 1)
 			go func() {
-				serveDone <- httpserver.Serve(signalCtx, "Manager", server, listener, test.timeout)
+				serveDone <- httpserver.Serve(signalCtx, logger, server, listener, test.timeout)
 			}()
 
 			type requestResult struct {
@@ -126,6 +132,7 @@ func TestServeShutdown(t *testing.T) {
 				if response := receive(t, testCtx, result, "connection close"); response.err == nil || testCtx.Err() != nil {
 					t.Fatalf("request result = %+v, want the server to close the active connection", response)
 				}
+				assertForcedShutdownLog(t, &logs)
 				return
 			}
 
@@ -145,6 +152,37 @@ func TestServeShutdown(t *testing.T) {
 	}
 }
 
+func assertForcedShutdownLog(t *testing.T, logs io.Reader) {
+	t.Helper()
+	decoder := json.NewDecoder(logs)
+	var forcedCount int
+	for {
+		var record struct {
+			Level   string          `json:"level"`
+			Message string          `json:"msg"`
+			Event   string          `json:"event"`
+			Error   json.RawMessage `json:"error"`
+		}
+		if err := decoder.Decode(&record); errors.Is(err, io.EOF) {
+			break
+		} else if err != nil {
+			t.Fatal(err)
+		}
+		if record.Level == "ERROR" || record.Error != nil || strings.Contains(record.Message, context.DeadlineExceeded.Error()) {
+			t.Errorf("server logged the returned shutdown error: %+v", record)
+		}
+		if record.Event == "server.shutdown.forced" {
+			forcedCount++
+			if record.Level != "WARN" {
+				t.Errorf("forced shutdown level = %q, want WARN", record.Level)
+			}
+		}
+	}
+	if forcedCount != 1 {
+		t.Errorf("forced shutdown log count = %d, want 1", forcedCount)
+	}
+}
+
 func TestServeReturnsListenerError(t *testing.T) {
 	listener := listenForTest(t)
 	if err := listener.Close(); err != nil {
@@ -153,7 +191,8 @@ func TestServeReturnsListenerError(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
-	err := httpserver.Serve(ctx, "Manager", &http.Server{Handler: newHandler()}, listener, time.Second)
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	err := httpserver.Serve(ctx, logger, &http.Server{Handler: newHandler()}, listener, time.Second)
 	if !errors.Is(err, net.ErrClosed) {
 		t.Fatalf("serve error = %v, want a closed listener error", err)
 	}

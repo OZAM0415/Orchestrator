@@ -5,7 +5,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
-	"log"
+	"log/slog"
 	"net"
 	"net/http"
 	"os"
@@ -14,6 +14,7 @@ import (
 
 	"github.com/OZAM0415/Orchestrator/internal/healthz"
 	"github.com/OZAM0415/Orchestrator/internal/httpserver"
+	"github.com/OZAM0415/Orchestrator/internal/logging"
 )
 
 func main() {
@@ -25,15 +26,27 @@ func main() {
 		os.Exit(2)
 	}
 
-	if err := cfg.validate(); err != nil {
-		log.Fatal(err)
+	options, err := logging.ParseOptions(cfg.LogLevel, cfg.LogFormat)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
 	}
-	if err := run(cfg); err != nil {
-		log.Fatal(err)
+	logger, err := logging.New(os.Stderr, "manager", options)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+
+	if err = cfg.validate(); err == nil {
+		err = run(cfg, logger)
+	}
+	if err != nil {
+		logger.Error("Application failed", "event", "application.failed", "error", err)
+		os.Exit(1)
 	}
 }
 
-func run(cfg config) error {
+func run(cfg config, logger *slog.Logger) error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
@@ -46,8 +59,8 @@ func run(cfg config) error {
 		Handler:           newHandler(),
 		ReadHeaderTimeout: cfg.ReadHeaderTimeout,
 	}
-	log.Printf("Manager listening on %s", listener.Addr())
-	return httpserver.Serve(ctx, "Manager", server, listener, cfg.ShutdownTimeout)
+	logger.Info("HTTP server listening", "event", "server.started", "address", listener.Addr().String())
+	return httpserver.Serve(ctx, logger, server, listener, cfg.ShutdownTimeout)
 }
 
 func newHandler() http.Handler {
