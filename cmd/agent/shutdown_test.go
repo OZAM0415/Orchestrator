@@ -7,25 +7,16 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"flag"
 	"io"
 	"net"
 	"net/http"
 	"os"
-	"os/exec"
 	"syscall"
 	"testing"
 	"time"
 )
 
 func TestAgentGracefulShutdown(t *testing.T) {
-	const childEnv = "ORCHESTRATOR_AGENT_SHUTDOWN_TEST_CHILD"
-	if os.Getenv(childEnv) == "1" {
-		os.Args = append([]string{os.Args[0]}, flag.Args()...)
-		main()
-		return
-	}
-
 	for _, tt := range []struct {
 		signal os.Signal
 		level  string
@@ -46,9 +37,7 @@ func TestAgentGracefulShutdown(t *testing.T) {
 				t.Fatal(err)
 			}
 
-			child := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestAgentGracefulShutdown$", "--",
-				"-listen", address, "-log-level", tt.level, "-log-format", "json")
-			child.Env = append(os.Environ(), childEnv+"=1")
+			child := agentCLICommand(ctx, "-listen", address, "-log-level", tt.level, "-log-format", "json")
 			var stderr bytes.Buffer
 			child.Stderr = &stderr
 			if err := child.Start(); err != nil {

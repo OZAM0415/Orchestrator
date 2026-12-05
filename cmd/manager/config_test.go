@@ -5,6 +5,7 @@ import (
 	"errors"
 	"flag"
 	"io"
+	"net"
 	"strings"
 	"testing"
 	"time"
@@ -114,8 +115,10 @@ func TestConfigValidateRejectsInvalidListenAddress(t *testing.T) {
 	for _, address := range []string{"127.0.0.1", "[::1]", "127.0.0.1:-1", "127.0.0.1:65536"} {
 		t.Run(address, func(t *testing.T) {
 			cfg := config{ListenAddress: address, ReadHeaderTimeout: time.Second, ShutdownTimeout: time.Second}
-			if err := cfg.validate(); err == nil {
-				t.Errorf("validate() accepted invalid address %q", address)
+			err := cfg.validate()
+			var cause *net.AddrError
+			if !errors.As(err, &cause) {
+				t.Errorf("validate() error for %q = %v, want wrapped *net.AddrError", address, err)
 			}
 		})
 	}

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"flag"
 	"io"
+	"net"
 	"strings"
 	"testing"
 	"time"
@@ -109,8 +110,14 @@ func TestConfigValidateListenAddress(t *testing.T) {
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			cfg := config{ListenAddress: tt.address, ReadHeaderTimeout: time.Second, ShutdownTimeout: time.Second}
-			if err := cfg.validate(); (err != nil) != tt.wantErr {
-				t.Errorf("validate() error = %v, want error = %t", err, tt.wantErr)
+			err := cfg.validate()
+			if tt.wantErr {
+				var addrErr *net.AddrError
+				if !errors.As(err, &addrErr) {
+					t.Errorf("validate() error = %v, want wrapped *net.AddrError", err)
+				}
+			} else if err != nil {
+				t.Errorf("validate() error = %v, want nil", err)
 			}
 		})
 	}
