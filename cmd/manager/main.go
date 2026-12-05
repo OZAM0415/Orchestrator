@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"errors"
 	"flag"
 	"fmt"
 	"log"
@@ -14,6 +13,7 @@ import (
 	"time"
 
 	"github.com/OZAM0415/Orchestrator/internal/healthz"
+	"github.com/OZAM0415/Orchestrator/internal/httpserver"
 )
 
 const shutdownTimeout = 10 * time.Second
@@ -41,38 +41,7 @@ func run(listenAddress string) error {
 		ReadHeaderTimeout: 5 * time.Second,
 	}
 	log.Printf("Manager listening on %s", listener.Addr())
-	return serve(ctx, server, listener, shutdownTimeout)
-}
-
-func serve(ctx context.Context, server *http.Server, listener net.Listener, timeout time.Duration) error {
-	serveDone := make(chan error, 1)
-	go func() {
-		serveDone <- server.Serve(listener)
-	}()
-
-	select {
-	case err := <-serveDone:
-		return errors.Join(fmt.Errorf("serve HTTP: %w", err), server.Close())
-	case <-ctx.Done():
-	}
-
-	log.Printf("Manager shutdown started (timeout %s)", timeout)
-	shutdownCtx, cancel := context.WithTimeout(context.Background(), timeout)
-	defer cancel()
-
-	var shutdownErr error
-	if err := server.Shutdown(shutdownCtx); err != nil {
-		log.Printf("Manager closing active connections after shutdown failed: %v", err)
-		shutdownErr = errors.Join(fmt.Errorf("shutdown HTTP server: %w", err), server.Close())
-	}
-
-	if err := <-serveDone; !errors.Is(err, http.ErrServerClosed) {
-		return errors.Join(shutdownErr, fmt.Errorf("serve HTTP: %w", err))
-	}
-	if shutdownErr == nil {
-		log.Print("Manager shutdown complete")
-	}
-	return shutdownErr
+	return httpserver.Serve(ctx, "Manager", server, listener, shutdownTimeout)
 }
 
 func newHandler() http.Handler {

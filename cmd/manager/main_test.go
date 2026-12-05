@@ -10,6 +10,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/OZAM0415/Orchestrator/internal/httpserver"
 )
 
 func TestHealthz(t *testing.T) {
@@ -80,7 +82,7 @@ func TestServeShutdown(t *testing.T) {
 
 			serveDone := make(chan error, 1)
 			go func() {
-				serveDone <- serve(signalCtx, server, listener, test.timeout)
+				serveDone <- httpserver.Serve(signalCtx, "Manager", server, listener, test.timeout)
 			}()
 
 			type requestResult struct {
@@ -151,7 +153,7 @@ func TestServeReturnsListenerError(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
-	err := serve(ctx, &http.Server{Handler: newHandler()}, listener, time.Second)
+	err := httpserver.Serve(ctx, "Manager", &http.Server{Handler: newHandler()}, listener, time.Second)
 	if !errors.Is(err, net.ErrClosed) {
 		t.Fatalf("serve error = %v, want a closed listener error", err)
 	}
