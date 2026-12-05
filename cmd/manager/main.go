@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"log"
@@ -10,38 +11,43 @@ import (
 	"os"
 	"os/signal"
 	"syscall"
-	"time"
 
 	"github.com/OZAM0415/Orchestrator/internal/healthz"
 	"github.com/OZAM0415/Orchestrator/internal/httpserver"
 )
 
-const shutdownTimeout = 10 * time.Second
-
 func main() {
-	listenAddress := flag.String("listen", "127.0.0.1:8080", "Manager HTTP listen address")
-	flag.Parse()
+	cfg, err := parseConfig(os.Args[0], os.Args[1:], os.Stderr)
+	switch {
+	case errors.Is(err, flag.ErrHelp):
+		return
+	case err != nil:
+		os.Exit(2)
+	}
 
-	if err := run(*listenAddress); err != nil {
+	if err := cfg.validate(); err != nil {
+		log.Fatal(err)
+	}
+	if err := run(cfg); err != nil {
 		log.Fatal(err)
 	}
 }
 
-func run(listenAddress string) error {
+func run(cfg config) error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	listener, err := net.Listen("tcp", listenAddress)
+	listener, err := net.Listen("tcp", cfg.ListenAddress)
 	if err != nil {
-		return fmt.Errorf("listen on %s: %w", listenAddress, err)
+		return fmt.Errorf("listen on %s: %w", cfg.ListenAddress, err)
 	}
 
 	server := &http.Server{
 		Handler:           newHandler(),
-		ReadHeaderTimeout: 5 * time.Second,
+		ReadHeaderTimeout: cfg.ReadHeaderTimeout,
 	}
 	log.Printf("Manager listening on %s", listener.Addr())
-	return httpserver.Serve(ctx, "Manager", server, listener, shutdownTimeout)
+	return httpserver.Serve(ctx, "Manager", server, listener, cfg.ShutdownTimeout)
 }
 
 func newHandler() http.Handler {

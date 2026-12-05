@@ -5,7 +5,6 @@ package main
 import (
 	"bufio"
 	"context"
-	"fmt"
 	"io"
 	"os"
 	"os/exec"
@@ -18,9 +17,15 @@ import (
 func TestAgentGracefulShutdown(t *testing.T) {
 	const childEnv = "ORCHESTRATOR_AGENT_SHUTDOWN_TEST_CHILD"
 	if os.Getenv(childEnv) == "1" {
-		if err := run("127.0.0.1:0"); err != nil {
-			fmt.Fprintln(os.Stderr, err)
-			os.Exit(1)
+		cfg, err := parseConfig(os.Args[0], []string{"-listen", "127.0.0.1:0"}, os.Stderr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := cfg.validate(); err != nil {
+			t.Fatal(err)
+		}
+		if err := run(cfg); err != nil {
+			t.Fatal(err)
 		}
 		return
 	}
