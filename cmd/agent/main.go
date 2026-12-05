@@ -1,22 +1,39 @@
 package main
 
 import (
+	"context"
 	"flag"
+	"fmt"
 	"log"
 	"net"
 	"net/http"
+	"os"
+	"os/signal"
+	"syscall"
 	"time"
 
 	"github.com/OZAM0415/Orchestrator/internal/healthz"
+	"github.com/OZAM0415/Orchestrator/internal/httpserver"
 )
+
+const shutdownTimeout = 10 * time.Second
 
 func main() {
 	listenAddress := flag.String("listen", "127.0.0.1:8091", "Agent HTTP listen address")
 	flag.Parse()
 
-	listener, err := net.Listen("tcp", *listenAddress)
-	if err != nil {
+	if err := run(*listenAddress); err != nil {
 		log.Fatal(err)
+	}
+}
+
+func run(listenAddress string) error {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	listener, err := net.Listen("tcp", listenAddress)
+	if err != nil {
+		return fmt.Errorf("listen on %s: %w", listenAddress, err)
 	}
 
 	server := &http.Server{
@@ -24,9 +41,7 @@ func main() {
 		ReadHeaderTimeout: 5 * time.Second,
 	}
 	log.Printf("Agent listening on %s", listener.Addr())
-	if err := server.Serve(listener); err != nil {
-		log.Fatal(err)
-	}
+	return httpserver.Serve(ctx, "Agent", server, listener, shutdownTimeout)
 }
 
 func newHandler() http.Handler {
