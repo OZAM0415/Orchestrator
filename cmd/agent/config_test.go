@@ -32,11 +32,23 @@ func TestParseConfig(t *testing.T) {
 				ListenAddress:     tt.want,
 				ReadHeaderTimeout: 5 * time.Second,
 				ShutdownTimeout:   10 * time.Second,
+				LogLevel:          "info",
+				LogFormat:         "text",
 			}
 			if got != want {
 				t.Errorf("parseConfig() = %+v, want %+v", got, want)
 			}
 		})
+	}
+}
+
+func TestParseLoggingFlags(t *testing.T) {
+	cfg, err := parseConfig("agent", []string{"-log-level", "debug", "-log-format=json"}, io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.LogLevel != "debug" || cfg.LogFormat != "json" {
+		t.Errorf("logging flags parsed as level %q and format %q, want debug and json", cfg.LogLevel, cfg.LogFormat)
 	}
 }
 
@@ -50,6 +62,7 @@ func TestParseConfigDiagnostics(t *testing.T) {
 		{name: "help before validation", args: []string{"-listen", "invalid", "-help"}},
 		{name: "unknown flag", args: []string{"-unknown"}, diagnostic: "flag provided but not defined: -unknown"},
 		{name: "missing flag value", args: []string{"-listen"}, diagnostic: "flag needs an argument: -listen"},
+		{name: "missing logging flag value", args: []string{"-log-level"}, diagnostic: "flag needs an argument: -log-level"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			var output bytes.Buffer
@@ -67,8 +80,9 @@ func TestParseConfigDiagnostics(t *testing.T) {
 				}
 			}
 			if !strings.Contains(output.String(), "Usage of agent-test:") ||
-				!strings.Contains(output.String(), `(default "127.0.0.1:8091")`) {
-				t.Errorf("output = %q, want named usage with the default address", output.String())
+				!strings.Contains(output.String(), `(default "127.0.0.1:8091")`) ||
+				!strings.Contains(output.String(), "-log-level") || !strings.Contains(output.String(), "-log-format") {
+				t.Errorf("output = %q, want named usage with the default address and logging flags", output.String())
 			}
 		})
 	}

@@ -13,6 +13,8 @@ Orchestrator는 오래 걸리는 작업을 접수하고, 워커가 수행한 각
 | 수신 주소 (`-listen`) | `127.0.0.1:8080` | `127.0.0.1:8091` |
 | HTTP 요청 헤더 읽기 제한 | 5초 | 5초 |
 | HTTP 정상 종료 유예 | 10초 | 10초 |
+| 로그 레벨 (`-log-level`) | `info` | `info` |
+| 로그 형식 (`-log-format`) | `text` | `text` |
 
 Go 1.24 이상에서 Manager와 Agent를 각각 별도의 터미널에서 실행한다.
 
@@ -34,6 +36,16 @@ curl -fsS http://127.0.0.1:8091/healthz
 각 서버는 HTTP 200과 `{"status":"ok"}`를 반환한다. 수신 주소를 바꾸려면 `go run ./cmd/agent -listen 127.0.0.1:8092`처럼 `-listen`을 지정한다. `127.0.0.1:0`을 지정하면 OS가 포트를 선택하고, 서버가 시작 로그에 실제 수신 주소를 출력한다.
 
 Manager와 Agent는 `Ctrl+C`(SIGINT) 또는 SIGTERM을 받으면 새 TCP 연결을 받지 않고 진행 중인 HTTP 요청이 끝나기를 최대 10초 기다린다. 대기 중에 종료 신호가 다시 와도 처음 시작한 제한 시간으로 정리를 계속한다. 요청이 모두 끝나면 종료 코드 0을 반환한다. 제한 시간이 지나면 남은 연결을 닫고 오류를 기록한 뒤 종료 코드 1을 반환한다.
+
+### 로그
+
+두 서비스는 로그를 stderr에 출력한다. `-log-level`로 `debug`, `info`, `warn`, `error` 중 최소 기록 레벨을 선택하고, `-log-format`으로 `text` 또는 `json`을 선택한다. 옵션 값은 대소문자를 구분하지 않는다.
+
+```bash
+go run ./cmd/manager -log-level debug -log-format json
+```
+
+`component` 값은 서비스에 따라 `manager` 또는 `agent`다. `msg`는 사람이 읽는 메시지이고, `event`는 `server.started`나 `server.shutdown.completed`처럼 생명주기 상태를 식별하는 값이다. `warn` 또는 `error`에서는 INFO 레벨의 시작과 정상 종료 로그가 필터링되므로 기동 여부는 `/healthz`로 확인한다.
 
 ## 시스템 구성
 

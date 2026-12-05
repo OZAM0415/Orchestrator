@@ -33,9 +33,34 @@ func TestParseConfig(t *testing.T) {
 				ListenAddress:     tt.want,
 				ReadHeaderTimeout: 5 * time.Second,
 				ShutdownTimeout:   10 * time.Second,
+				LogLevel:          "info",
+				LogFormat:         "text",
 			}
 			if got != want {
 				t.Errorf("parseConfig() = %+v, want %+v", got, want)
+			}
+		})
+	}
+}
+
+func TestParseConfigLoggingFlags(t *testing.T) {
+	for _, tt := range []struct {
+		name       string
+		args       []string
+		wantLevel  string
+		wantFormat string
+	}{
+		{name: "overrides", args: []string{"--log-level=debug", "-log-format", "json"}, wantLevel: "debug", wantFormat: "json"},
+		{name: "explicit empty options", args: []string{"-log-level=", "-log-format="}},
+		{name: "last options win", args: []string{"-log-level=warn", "-log-format=json", "-log-level=error", "-log-format=text"}, wantLevel: "error", wantFormat: "text"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := parseConfig("manager", tt.args, io.Discard)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got.LogLevel != tt.wantLevel || got.LogFormat != tt.wantFormat {
+				t.Errorf("logging options = %q/%q, want %q/%q", got.LogLevel, got.LogFormat, tt.wantLevel, tt.wantFormat)
 			}
 		})
 	}
@@ -63,6 +88,9 @@ func TestParseConfigReportsFlagErrors(t *testing.T) {
 			got := output.String()
 			if strings.Count(got, "Usage of test-manager:") != 1 || !strings.Contains(got, tt.wantDiagnostic) {
 				t.Errorf("diagnostic = %q, want one usage message and %q", got, tt.wantDiagnostic)
+			}
+			if tt.wantHelp && (!strings.Contains(got, "-log-level string") || !strings.Contains(got, "-log-format string")) {
+				t.Errorf("diagnostic = %q, want logging flags in usage", got)
 			}
 		})
 	}
