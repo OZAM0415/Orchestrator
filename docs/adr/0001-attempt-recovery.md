@@ -1,6 +1,8 @@
 # ADR 0001. 시작 응답 유실과 Agent 재시작 시 Attempt 복구
 
-**상태** 채택
+**상태** 대체됨
+
+**관계** [ADR 0006 — Attempt 전송 불확실성과 장애 복구](0006-attempt-dispatch-and-recovery.md)가 이 결정을 대체한다. 아래는 당시의 결정과 근거다.
 
 ## 배경
 
