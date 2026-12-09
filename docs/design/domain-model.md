@@ -21,11 +21,11 @@ Manager 한 대와 단일 슬롯 Agent 한 대가 `ai.text.generate` 작업을 �
 | Job | Manager가 발급하는 `JobID`. 하나의 Job에 하나 이상의 Attempt가 속한다. | 접수부터 최종 판정까지 사용자 요청 한 건을 추적한다. 검증된 입력과 실행 정책, 현재 상태, 취소 의도, 필요한 경우 다음 재시도 시각을 기록한다. Manager가 Job의 최종 상태와 성공 결과로 사용할 Attempt를 확정한다. |
 | Attempt | Manager가 발급하는 고유 `AttemptID`, 소속 `JobID`, Job 내 `Generation`. | 실행 시도 한 번을 나타낸다. 생성, 슬롯 대기, 전달 단계에도 존재할 수 있다. Manager가 실행 의도와 영속 상태, 관찰한 최종 결과 또는 실패 사유를 기록한다. Agent의 실행 기록은 관찰의 근거가 된다. |
 | Agent | 프로세스가 시작할 때 발급하는 `AgentInstanceID`. Attempt의 전달 대상과 실행 참조를 실제 프로세스에 연결한다. | 준비 상태, 슬롯 확보와 반환, 접수한 Attempt의 실제 실행과 결과 보고를 맡는다. Agent 재시작은 새 인스턴스 ID로 구분한다. 초기 구성은 프로세스 인스턴스를 식별하며, 다중 Agent 등록에 사용할 논리 식별자는 후속 설계에서 다룬다. |
-| Event | Manager가 발급하는 `EventID`, 대상 `JobID`, Attempt에 관한 사건이면 `AttemptID`. | 접수, 상태 변경, 취소 의도, 실행 결과 확정처럼 Manager가 저장한 도메인 사실의 이력이다. 같은 Job의 이력은 저장된 추가 순서를 따른다. 현재 상태는 Job과 Attempt 레코드에서 읽는다. Event Sourcing은 이 모델의 범위 밖이다. |
+| Event | Manager가 발급하는 `EventID`, 대상 `JobID`, Attempt가 관련된 사건이면 `AttemptID`. | 접수, 상태 변경, 취소 의도, 실행 결과 확정처럼 Manager가 저장한 도메인 사실의 이력이다. 같은 Job의 이력은 저장된 추가 순서를 따른다. 현재 상태는 Job과 Attempt 레코드에서 읽는다. Event Sourcing은 이 모델의 범위 밖이다. |
 
 첫 Attempt에는 생성 시 새 ID와 Generation 1을 부여한다. 이후에는 **업무상 재시도가 확정돼 새 Attempt를 생성·저장할 때** 새 ID와 다음 Generation을 부여한다. 재시도 예정 시각까지 기다리거나, 슬롯이 부족해 대기하거나, 접수 응답을 받지 못해 네트워크 요청을 재전송하는 동안에는 같은 ID와 Generation을 유지한다. Generation은 Job 내 시도의 순서와 이전 관찰을 구분하는 데 쓰고, Attempt ID는 개별 시도를 조회하고 중복 접수를 판별하는 데 쓴다.
 
-Manager는 현재 Attempt ID·Generation·대상 바인딩·취소 의도와 전이 조건을 검증하고 Job·Attempt 상태 갱신과 관련 Event 기록을 하나의 원자적 변경으로 처리한다. 최신 바인딩에 귀속되는 관찰만 적용한다. 이미 확정한 종결 결과의 같은 보고를 다시 받으면 상태와 Event를 그대로 유지한다.
+Manager는 현재 Attempt ID·Generation·대상 바인딩·취소 의도와 전이 조건을 검증하고 Job·Attempt 상태 갱신과 관련 Event 기록을 하나의 원자적 변경으로 처리한다. 도메인 통합 메서드는 전달받은 스냅샷에서 전체 후보를 구성한다. 최신 바인딩에 귀속되는 관찰만 적용하며, 이미 확정한 종결 결과의 같은 보고를 다시 받으면 상태와 Event를 그대로 유지한다. [Event 생성 계약](domain-invariants.md#event-생성-계약)
 
 Manager는 미실행과 지연 시작 차단, 신뢰할 수 있는 종결 결과 또는 ADR 0006에 따른 유실 판정을 근거로 취소 완료를 확정한다. 사용자 취소 의도가 완료 판정보다 먼저 저장됐으면 Job은 `CANCELLED`로 확정하고, Attempt에는 확인한 결과나 유실 판정을 보존한다. 취소 의도가 저장된 Job에서는 신규 시작 승인, 대상 재선정, 업무상 재시도 생성을 차단한다. [ADR 0006](../adr/0006-attempt-dispatch-and-recovery.md)
 
@@ -73,9 +73,10 @@ Manager는 Attempt의 실행 의도와 대상 `AgentInstanceID`를 영속적으�
 | Agent 접수 시각 | Agent가 슬롯을 확보하고 실행을 수락한 시점이다. ADR 0002에 따른 실행 제한 시간의 시작점이다. |
 | Manager 관찰 시각 | Manager가 Agent의 접수, 실행 상태 또는 결과 보고를 확인한 시점이다. |
 | 실제 실행 종료 시각 | Agent가 해당 실행이 끝났다고 확인한 시점이다. 실행 기록이 유실돼 확인할 수 없는 경우도 있다. |
+| Event의 `RecordedAt` | Manager가 변경 후보를 계산할 때 명령에 전달한 시각이다. 같은 명령에서 만들어진 Event는 같은 시각을 사용하며, 이력에서는 추가 순서를 따른다. |
 | 저장 시각 | Manager가 상태 변경이나 Event를 영속 기록에 반영한 시점이다. |
 
-위 시각의 필드명, 타입, 직렬화 방식은 후속 설계에서 정한다. Manager 관찰·저장 시각을 Agent 접수 시각으로 사용하지 않는다. 서로 다른 프로세스의 시각 비교를 실행 제한 시간 판정의 전제로 두지 않는다.
+시각의 영속 직렬화 방식은 후속 설계에서 정한다. Manager 관찰·저장 시각을 Agent 접수 시각으로 사용하지 않는다. 서로 다른 프로세스의 시각 비교를 실행 제한 시간 판정의 전제로 두지 않는다.
 
 ## 제안 — 공통 도메인과 실행기 경계
 
@@ -97,6 +98,6 @@ Manager는 Attempt의 실행 의도와 대상 `AgentInstanceID`를 영속적으�
 ## 미결정 사항과 ADR 검토
 
 - **운영 증거와 기록 보존.** ADR 0006이 요구하는 퇴역·기록 복구 불가 증거를 실제 배포 환경에서 제공하는 방법과 접수·종결·차단 기록을 인스턴스 생존 기간 동안 보존하기 위한 Agent의 용량·교체 절차를 후속 설계에서 정한다.
-- **후속 구현 설계.** 바인딩과 전송 가능 기록의 영속 표현, 실행 입력 동일성의 표현, Event 세부 정보, 저장소 스키마와 원자적 변경 구현은 별도 단계에서 정한다. 출발점은 [Job 상태 머신](job-state-machine.md), [Attempt 상태 머신](attempt-state-machine.md), [Manager–Agent 통신 계약](communication-contract.md)이다.
+- **후속 구현 설계.** 바인딩과 전송 가능 기록의 영속 표현, 실행 입력 동일성의 표현, Event 조회 형식, 저장소 스키마와 원자적 변경 구현은 별도 단계에서 정한다. 출발점은 [Job 상태 머신](job-state-machine.md), [Attempt 상태 머신](attempt-state-machine.md), [Manager–Agent 통신 계약](communication-contract.md)이다.
 
 후속 검증에는 시작 응답 유실 후 Manager 재시작, 전송 가능 기록 저장 직후 호출 전 종료, 대상 재선정과 기존 발송 승인 경합, 취소 뒤 늦게 도착하는 시작 요청, 퇴역 근거의 유무, 이전 Generation의 결과를 포함한다.

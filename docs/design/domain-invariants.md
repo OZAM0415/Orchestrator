@@ -92,7 +92,7 @@ Job과 Attempt의 상태 집합, 허용 전이, 결과 매핑은 기존 상태 �
 | INV-01~05 | 필수 식별자, Job 내부 ID 고유성, Attempt 소속, 세대 집합 `1..N`, 최신 참조, 시도 한도, 이전 Attempt의 허용된 종결, 실행 입력과 정책의 구조 |
 | INV-06~09 | 24개 허용 상태 조합, 남은 시도 횟수, 취소 의도, 종결 시각과 성공 참조. `RETRY_WAIT`의 예약은 현재 Attempt의 종결 판정과 같은 시각에 확정되며 예정 시각은 그 판정 시각에 저장된 고정 `Delay`를 더한 값이어야 한다. `CANCELLING`에서 종결 Attempt를 승계할 수 있는 잔여 횟수와 사유도 검사한다. |
 | INV-10~13, INV-17 | 현재 바인딩에 귀속된 종결 근거, 바인딩 번호와 이력, 전송 승인 및 접수 증거의 관계. `BindingRevision`은 1부터 엄격히 증가하며 중간 번호의 연속성은 요구하지 않는다. 종결 Attempt에는 경로별 Fact가 필요하다. 두 `LOST` 경로를 구분하고 모순된 사실을 거절한다. 운영 증거에는 출처 ID가 필요하고, Agent 출처 ID가 주어지면 대상 바인딩의 인스턴스와 일치해야 한다. 선택 시각은 미확인일 때 비워 둘 수 있다. |
-| INV-14 | Event의 종류, Job·Attempt·바인딩 참조와 Event ID 고유성. 전체 이력에 Job 접수 Event와 각 Attempt의 생성 Event가 최소 한 건씩 있어야 한다. 재선정 Event는 최초 이후 바인딩을, 전송 승인 Event는 승인 기록이 있는 바인딩을 참조한다. 각 종류의 정확한 개수와 사건 간 순서는 Event 생성 계약에서 정한다. |
+| INV-14 | Event의 종류, Job·Attempt·바인딩 참조와 Event ID 고유성. 전체 이력에 Job 접수 Event와 각 Attempt의 생성 Event가 최소 한 건씩 있어야 한다. 재선정 Event는 최초 이후 바인딩을, 전송 승인 Event는 승인 기록이 있는 바인딩을 참조한다. 새 Event의 정확한 개수와 순서는 [Event 생성 계약](#event-생성-계약)을 따른다. |
 | INV-20 | 유효하지 않은 스냅샷의 진단을 반환하면서 원본을 보존한다. |
 
 취소 의도가 영구 거절 판정보다 먼저 저장된 미실행 Attempt는 함께 기록된 거절 Fact를 보존하면서 시작 차단 근거로 `CANCELLED`를 표현할 수 있다. 이미 확정된 실행 전 영구 거절을 `FAILED`로 보존한 채 Job이 취소되려면 재시도 대기에서 취소할 수 있는 잔여 횟수가 필요하다. 실제 선행 상태와 경합의 결과는 변경 시점에 검증한다.
@@ -115,7 +115,7 @@ Attempt 상태 머신은 13개 전이의 Trigger와 Guard를 검사한다(INV-06
 
 관찰 후보는 원래 바인딩과 기존 전송 승인에 귀속된다(INV-10·11·17). 병합은 확정 접수 시각을 보존하며 동일 전송 요청의 시각 충돌을 거절한다. 별개 요청의 전달 증거로 대표 기록을 바꿀 수 있고, 같은 기록이나 이전 보고에서는 결과와 갱신 시각을 유지한다(INV-10·13). 종결 후보는 상태·결과·사유와 판정 근거를 함께 검증한다. 두 `LOST` 경로는 기존 전달 증거 유무에 따라 구분하고 확보한 실제 종결 결과를 우선한다(INV-12). [Attempt 상태 머신의 후보 API와 증거 규칙](attempt-state-machine.md#go-구현과-변경-후보)
 
-원격 사실의 진위, 출처의 권한, 보고 및 모듈 결과의 의미 검증은 호출 경계의 책임이다. 종결 재보고에서 표현이 다른 결과나 사유 상세의 의미상 동일성 판단은 그 대상과 종결 상태·사유, 확정 값과 보고 값 모두에 귀속된다(INV-10). 통합 계층은 최신 확정 상태에서 Guard를 재검사하고 Job·Attempt·관련 Event를 조립해 스냅샷 검증을 적용한다. 발송 승인, 예약, 시도 횟수 소비는 영속 변경이 확정될 때 성립한다. 동시 변경 제어와 저장 결과가 불확실할 때의 대조는 State Store와 후속 통합 계층이 담당한다(INV-15~17).
+원격 사실의 진위, 출처의 권한, 보고 및 모듈 결과의 의미 검증은 호출 경계의 책임이다. 종결 재보고에서 표현이 다른 결과나 사유 상세의 의미상 동일성 판단은 그 대상과 종결 상태·사유, 확정 값과 보고 값 모두에 귀속된다(INV-10). 통합 메서드는 전달받은 스냅샷에서 기존 Guard에 따라 후보를 계산한다. 호출 경계는 최신 확정 상태에서 Guard를 재검사한 뒤 후보 전체를 저장해야 한다. 발송 승인, 예약, 시도 횟수 소비는 영속 변경이 확정될 때 성립한다. 동시 변경 제어와 저장 결과가 불확실할 때의 대조는 State Store와 실행 경계가 담당한다(INV-15~17). [Go 통합 변경 후보](#go-통합-변경-후보)
 
 ## Job과 Attempt 상태 조합의 추가 검증 조건
 
@@ -137,6 +137,53 @@ Manager는 최신 확정 레코드에서 Attempt ID·Generation·대상 바인�
 | 기존 실행 취소 | 저장된 취소 의도와 원래 대상의 해당 Attempt를 기준으로 중단 또는 시작 차단을 요청한다. 요청 접수와 차단·종료의 확인은 별도로 검증한다. |
 
 원격 호출은 영속 변경 경계 밖에서 수행하고, 원격 결과는 최신 상태에 대조한 뒤 반영한다. 동일 시작 요청의 재전송에도 최신 전송 Guard를 적용한다. 영속 승인과 호출 사이의 경합은 남으므로, 이미 승인되어 전달될 수 있는 요청은 원래 대상을 조회·취소하고 Agent의 원자적 접수와 Tombstone 계약으로 처리한다. [대상 재선정](communication-contract.md#동일-attempt의-대상-재선정) · [지연 시작 차단](communication-contract.md#지연-시작-차단과-tombstone)
+
+### Go 통합 변경 후보
+
+초기 접수에는 `NewInitialJobRecord`를 사용한다. 이후 전체 변경 후보가 필요한 호출부는 명령별 `JobRecord.With*` 메서드를 사용한다. 각 메서드는 대응하는 `Plan*`을 한 번 호출하고, 그 결과에 명령별 Event를 추가해 전체 후보를 검증한다. `Plan*`은 개별 상태 전이 판단과 Guard 검증에 사용한다. `CheckStartEligibility`와 `CheckAttemptRedispatch`는 전달받은 상태에서 자격만 검사한다.
+
+| 통합 메서드 | 반환값 |
+| --- | --- |
+| `WithAttemptIntent`, `WithAttemptReselection`, `WithRetry` | `(JobRecord, error)` |
+| `WithAttemptDispatchAuthorization`, `WithCancelRequest`, `WithCancelCompletion` | `(JobRecord, bool, error)` |
+| `WithAttemptObservation` | `(JobRecord, ObservationEffect, error)` |
+
+각 메서드는 기존 `Plan*` 인자에 `...EventID`를 더 받는다. 성공한 변경에는 `JobRecord.Validate()`를 통과한 전체 후보를 반환한다. 조립은 `CurrentAttemptID`로 찾은 기존 Attempt와 교체 후보의 소속·ID·Generation을 대조해 같은 위치에서 교체하고, 업무상 재시도에서만 새 Attempt를 이력 끝에 추가한다. 고정 `ExecutionSpec`과 `RetryPolicy`, 이전 Attempt와 그 종결 결과, 기존 Event의 내용과 순서를 보존한다. 입력과 결과의 슬라이스와 가변 중첩 값은 분리한다.
+
+무변경에는 내용이 같은 분리된 레코드와 `false` 또는 `ObservationUnchanged`를 반환한다. `ObservationAttemptOnly`와 `ObservationJobAndAttempt`는 기존 Plan의 효과를 따른다. 오류에는 빈 `JobRecord`를 반환하며 변경 여부는 `false`, 관찰 효과는 `ObservationUnchanged`다. 호출부는 효과나 변경 여부를 확인하기 전에 `error`를 확인한다. 후보 반환은 입력 스냅샷에서 계산한 결과이며, 최신 상태 확인과 영속 확정 및 실제 발송은 실행 경계가 담당한다.
+
+### Event 생성 계약
+
+새 Event의 `JobID`는 대상 Job이고 `RecordedAt`은 명령으로 전달받은 Manager의 후보 계산 시각이다. 같은 명령의 모든 Event는 같은 시각을 사용한다. 표의 `—`는 `AttemptID`가 `nil`, 상태 필드가 빈 값, 바인딩 리비전이 `0`임을 뜻한다.
+
+| 명령 또는 결과 | 건수와 추가 순서 | `AttemptID` | `JobStatus` | `AttemptStatus` | `BindingRevision` |
+| --- | --- | --- | --- | --- | --- |
+| 신규 Job 접수 | 2건 중 ① `JOB_ACCEPTED` | — | `QUEUED` | — | — |
+| 신규 Job 접수 | ② `ATTEMPT_CREATED` | 첫 Attempt | `QUEUED` | `CREATED` | — |
+| 최초 실행 의도 및 바인딩 | 1건 `ATTEMPT_STATUS_CHANGED` | 현재 Attempt | — | `STARTING` | `1` |
+| 대상 재선정 | 1건 `ATTEMPT_BINDING_RESELECTED` | 현재 Attempt | `QUEUED` | `STARTING` | 새 리비전 |
+| 최초 전송 승인 | 1건 `ATTEMPT_DISPATCH_AUTHORIZED` | 현재 Attempt | `QUEUED` | `STARTING` | 승인한 리비전 |
+| 일반 접수로 Job과 Attempt가 모두 전이 | 2건 중 ① `ATTEMPT_STATUS_CHANGED` | 관찰한 Attempt | — | `RUNNING` | 관찰 귀속 리비전 |
+| 일반 접수로 Job과 Attempt가 모두 전이 | ② `JOB_STATUS_CHANGED` | 관찰한 Attempt | `RUNNING` | — | — |
+| `CANCELLING` 중 최초 접수 | 1건 `ATTEMPT_STATUS_CHANGED` | 관찰한 Attempt | — | `RUNNING` | 관찰 귀속 리비전 |
+| 상태를 유지하는 전송·접수 증거 또는 `RunRef` 보강 | 0건 | — | — | — | — |
+| 취소 진행 없이 Job과 Attempt가 함께 종결 | 2건 중 ① `ATTEMPT_STATUS_CHANGED` | 종결된 Attempt | — | Attempt 종결 상태 | 관찰 귀속 리비전 |
+| 취소 진행 없이 Job과 Attempt가 함께 종결 | ② `JOB_STATUS_CHANGED` | 종결된 Attempt | Job 종결 상태 | — | — |
+| 종결 관찰로 재시도 예약 | 2건 중 ① `ATTEMPT_STATUS_CHANGED` | 종결된 Attempt | — | Attempt 종결 상태 | 관찰 귀속 리비전 |
+| 종결 관찰로 재시도 예약 | ② `JOB_STATUS_CHANGED` | 종결된 Attempt | `RETRY_WAIT` | — | — |
+| 예약 도달 후 새 Attempt 생성 | 2건 중 ① `ATTEMPT_CREATED` | 새 Attempt | `QUEUED` | `CREATED` | — |
+| 예약 도달 후 새 Attempt 생성 | ② `JOB_STATUS_CHANGED` | 새 Attempt | `QUEUED` | — | — |
+| 최초 사용자 취소 요청 | 1건 `JOB_CANCELLATION_REQUESTED` | — | `CANCELLING` | — | — |
+| 기존 종결 Attempt를 승계한 취소 완료 | 1건 `JOB_STATUS_CHANGED` | 승계한 현재 Attempt | `CANCELLED` | — | — |
+| 취소 중 새 Attempt 종결 | 2건 중 ① `ATTEMPT_STATUS_CHANGED` | 종결된 Attempt | — | Attempt 종결 상태 | 관찰 귀속 리비전 또는 미바인딩 취소의 `0` |
+| 취소 중 새 Attempt 종결 | ② `JOB_STATUS_CHANGED` | 종결된 Attempt | `CANCELLED` | — | — |
+| 동일 보고, 유효한 이전 관찰, 무변경으로 판정된 반복 승인·취소 또는 복구 보류 | 0건 | — | — | — | — |
+
+관찰은 실제 전후 상태를 각각 비교해 Event를 고른다. 두 상태가 바뀌면 Attempt Event를 먼저 추가한다. 최초 관찰이 종결이면 해당 종결 상태부터 기록한다. 최초 취소 요청의 Event 한 건은 취소 의도와 `CANCELLING` 전이를 함께 표현한다. 상태가 유지되는 증거 보강도 변경 후보가 될 수 있으며, 그 경우 새 Event는 0건이다.
+
+초기 접수는 `JobAcceptedEventID`와 `AttemptCreatedEventID`를 각각 사용한다. 다른 명령은 필요한 개수를 결정한 뒤 전달받은 `...EventID`의 앞부분을 Event 추가 순서대로 사용한다. 필요한 ID가 부족하거나 사용하는 ID가 비어 있거나 기존 이력 또는 같은 변경 안에서 중복되면 후보 전체를 거절한다. 남는 ID는 무시한다. Event가 0건이면 전달받은 ID 전부를 무시한다. ID 발급과 저장소 전체의 고유성 검사는 후속 경계가 담당한다.
+
+새 Event 묶음은 이력 끝에 붙인다. 기존 Event는 저장된 순서대로 읽고, `RecordedAt`은 그 순서를 결정하는 데 사용하지 않는다. 표의 정확한 개수와 순서는 새 변경에 적용되며, 과거 스냅샷은 기존 `Validate()` 기준으로 읽는다. Job과 Attempt의 현재 상태는 각 레코드에서 읽는다.
 
 ## 잘못된 상태 및 불확실한 커밋 처리
 
