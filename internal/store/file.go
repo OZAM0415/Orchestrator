@@ -1,0 +1,204 @@
+package store
+
+import (
+	"errors"
+	"io"
+	"io/fs"
+	"os"
+	"path/filepath"
+)
+
+const (
+	storeDirMode   = 0o700
+	storeFileMode  = 0o600
+	permissionBits = os.ModePerm | os.ModeSetuid | os.ModeSetgid | os.ModeSticky
+	snapshotName   = "state.json"
+	lockName       = "state.lock"
+)
+
+// fileOps is a call-scoped test boundary around publication and cleanup.
+type fileOps struct {
+	rename     func(string, string) error
+	sync       func(*os.File) error
+	close      func(*os.File) error
+	write      func(*os.File, []byte) (int, error)
+	createTemp func(string, string) (*os.File, error)
+}
+
+func (ops fileOps) withDefaults() fileOps {
+	if ops.rename == nil {
+		ops.rename = os.Rename
+	}
+	if ops.sync == nil {
+		ops.sync = (*os.File).Sync
+	}
+	if ops.close == nil {
+		ops.close = (*os.File).Close
+	}
+	if ops.write == nil {
+		ops.write = (*os.File).Write
+	}
+	if ops.createTemp == nil {
+		ops.createTemp = os.CreateTemp
+	}
+	return ops
+}
+
+func fileFailure(operation string, err error) error {
+	if errors.Is(err, fs.ErrNotExist) {
+		return failure(kindNotFound, operation, err)
+	}
+	if errors.Is(err, fs.ErrExist) {
+		return failure(kindAlreadyExists, operation, err)
+	}
+	return failure(kindIO, operation, err)
+}
+
+func checkStoreDirectory(path string) error {
+	info, err := os.Lstat(path)
+	if err != nil {
+		return fileFailure("inspect store directory", err)
+	}
+	if !info.IsDir() || info.Mode()&permissionBits != storeDirMode {
+		return failure(kindInvalidFile, "check store directory type and permissions", nil)
+	}
+	return nil
+}
+
+func setNewDirectoryMode(path string) error {
+	info, err := os.Lstat(path)
+	if err != nil {
+		return fileFailure("inspect new store directory", err)
+	}
+	if info.IsDir() && info.Mode()&permissionBits != storeDirMode {
+		if err := os.Chmod(path, storeDirMode); err != nil {
+			return fileFailure("set new store directory permissions", err)
+		}
+	}
+	return checkStoreDirectory(path)
+}
+
+func setNewFileMode(file *os.File, operation string) error {
+	info, err := file.Stat()
+	if err != nil {
+		return fileFailure(operation, err)
+	}
+	if !info.Mode().IsRegular() {
+		return failure(kindInvalidFile, operation, nil)
+	}
+	if info.Mode()&permissionBits == storeFileMode {
+		return nil
+	}
+	if err := file.Chmod(storeFileMode); err != nil {
+		return fileFailure(operation, err)
+	}
+	info, err = file.Stat()
+	if err != nil {
+		return fileFailure(operation, err)
+	}
+	if info.Mode()&permissionBits != storeFileMode {
+		return failure(kindInvalidFile, operation, nil)
+	}
+	return nil
+}
+
+func regularFileMetadata(path string, operation string) (os.FileInfo, error) {
+	info, err := os.Lstat(path)
+	if err != nil {
+		return nil, fileFailure(operation, err)
+	}
+	if !info.Mode().IsRegular() {
+		return nil, failure(kindInvalidFile, operation, nil)
+	}
+	return info, nil
+}
+
+func openExistingRegular(path string, operation string, ops fileOps) (*os.File, os.FileInfo, error) {
+	before, err := regularFileMetadata(path, operation)
+	if err != nil {
+		return nil, nil, err
+	}
+	file, err := openStoreFile(path, os.O_RDWR, 0)
+	if err != nil {
+		return nil, nil, fileFailure(operation, err)
+	}
+	info, err := file.Stat()
+	switch {
+	case err != nil:
+		err = fileFailure(operation, err)
+	case !info.Mode().IsRegular() || info.Mode()&permissionBits != storeFileMode || !os.SameFile(before, info):
+		err = failure(kindInvalidFile, operation, nil)
+	default:
+		return file, info, nil
+	}
+	return nil, nil, addCleanupError(err, closeFile(file, operation, ops))
+}
+
+func closeFile(file *os.File, operation string, ops fileOps) error {
+	if err := ops.close(file); err != nil {
+		return failure(kindIO, operation, err)
+	}
+	return nil
+}
+
+func syncDirectory(path, operation string, ops fileOps) (synced bool, result error) {
+	file, err := os.Open(path)
+	if err != nil {
+		return false, fileFailure(operation, err)
+	}
+	defer func() {
+		result = addCleanupError(result, closeFile(file, "close directory after "+operation, ops))
+	}()
+	if err := ops.sync(file); err != nil {
+		return false, failure(kindIO, operation, err)
+	}
+	return true, nil
+}
+
+type publication uint8
+
+const (
+	unpublished publication = iota
+	uncertainPublication
+	published
+)
+
+func publishSnapshot(dir string, data []byte, ops fileOps) (publication, error) {
+	name, err := writeTemporarySnapshot(dir, data, ops)
+	if err != nil {
+		return unpublished, err
+	}
+	// The caller holds the fixed lock across publication.
+	if err := ops.rename(name, filepath.Join(dir, snapshotName)); err != nil {
+		return uncertainPublication, failure(kindIO, "rename temporary snapshot", err)
+	}
+	synced, err := syncDirectory(dir, "sync store directory after rename", ops)
+	if !synced {
+		return uncertainPublication, err
+	}
+	return published, err
+}
+
+func writeTemporarySnapshot(dir string, data []byte, ops fileOps) (name string, result error) {
+	file, err := ops.createTemp(dir, "state-*.tmp")
+	if err != nil {
+		return "", fileFailure("create temporary snapshot", err)
+	}
+	defer func() {
+		result = addCleanupError(result, closeFile(file, "close temporary snapshot", ops))
+	}()
+	if err := setNewFileMode(file, "set temporary snapshot permissions"); err != nil {
+		return "", err
+	}
+	n, err := ops.write(file, data)
+	if err == nil && n != len(data) {
+		err = io.ErrShortWrite
+	}
+	if err != nil {
+		return "", failure(kindIO, "write temporary snapshot", err)
+	}
+	if err := ops.sync(file); err != nil {
+		return "", failure(kindIO, "sync temporary snapshot", err)
+	}
+	return file.Name(), nil
+}
