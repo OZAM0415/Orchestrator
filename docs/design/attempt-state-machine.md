@@ -2,7 +2,7 @@
 
 **상태** 검토 완료
 
-**관련 작업** [Issue #28 — Attempt State Machine 정의](https://github.com/OZAM0415/Orchestrator/issues/28)
+**관련 작업** [Issue #28 — Attempt State Machine 정의](https://github.com/OZAM0415/Orchestrator/issues/28) · [Issue #42 — Attempt State Machine 구현](https://github.com/OZAM0415/Orchestrator/issues/42)
 
 ## 배경 및 기존 설계 기준
 
@@ -90,6 +90,51 @@ Manager는 발송 승인 시 최신 상태에서 현재 Attempt ID·Generation, 
 - 이전 Attempt ID·Generation 또는 현재 대상 바인딩과 일치하지 않는 보고나 복구 증거를 현재 Attempt에 반영하는 동작.
 - 일시적 연결 장애, 호출 기한 만료, 단순 기록 부재 또는 참조 유무만을 근거로 접수 또는 종결을 확정하는 동작.
 - 취소 의도가 저장된 Job에서 새로운 시작을 승인하거나 업무상 재시도를 생성하는 동작.
+
+## Go 구현과 변경 후보
+
+생성은 기존 `NewInitialJobRecord`와 `PlanRetry`를 사용한다. 그 이후의 Attempt 명령은 검증된 `JobRecord`를 기준으로 후보를 만든다. `AttemptRef`는 Job·Attempt ID와 Generation을, `AttemptBindingRef`는 여기에 바인딩 리비전과 Agent 인스턴스를 더한다.
+
+| API | 검사와 반환 |
+| --- | --- |
+| `PlanAttemptIntent` | 취소 의도가 없는 `QUEUED` Job의 현재 `CREATED` Attempt를 검사한다. 대상과 의도 시각을 리비전 1에 기록하고 `STARTING` 후보를 반환한다. |
+| `PlanAttemptReselection` | `AttemptReselectionProof`의 원래 `Target`이 명령 대상과 최신 확정 바인딩에 일치해야 한다. 전송 가능 기록이 없어야 하며 `Fact`는 이전 송신 권한과 지연 전달 가능성까지 배제한 `NEVER_DISPATCHED`여야 한다. 이전 이력과 ID·Generation을 보존하며 리비전을 1 증가시킨다. 같은 인스턴스를 다시 선택해도 별개 바인딩으로 기록하며, 재선정에는 새 바인딩에 귀속된 근거가 필요하다. 최대 리비전에서 증가는 거절한다. |
+| `PlanAttemptDispatchAuthorization` | 최신 `STARTING` 바인딩에 최초 전송 승인 시각을 기록한다. 동일 바인딩에 기존 승인이 있으면 원래 값과 갱신 시각을 유지한다. |
+| `CheckAttemptRedispatch` | 취소 의도가 없는 현재 `STARTING` Attempt에서 기존 전송 승인, 같은 바인딩·고정 실행 입력, 호출 경계에서 검증한 재전송 근거를 확인한다. 재전송 승인이나 관찰을 새로 기록하지 않는다. |
+| `PlanAttemptObservation` | 검증된 관찰 사실에서 변경 후보를 계산한다. Job·Attempt 후보와 `ObservationEffect`를 반환한다. 확정 이력에 있는 이전 보고는 무변경이며 존재하지 않는 참조나 식별 불일치는 오류다. |
+
+새 리비전 발급은 현재 리비전의 다음 값으로 하며, 기존 스냅샷 검증은 1로 시작하는 엄격한 증가 순서를 검사한다. 재선정·전송 승인·재전송 검사는 모두 최신 Attempt ID·세대·바인딩과 취소 의도를 대조한다. 전송 요청은 저장된 승인이 확인된 뒤에만 실행할 수 있다. [바인딩과 재전송 계약](communication-contract.md#동일-attempt의-대상-재선정)
+
+### 관찰 증거 갱신
+
+`AttemptObservation`은 원래 보고의 식별 정보와 확인한 전송·접수·실행 참조·종결 또는 복구 사실을 전달한다. 새로운 원격 관찰을 반영할 때는 현재 바인딩의 기존 전송 승인을 확인한다. 바인딩 없는 로컬 미실행 취소는 리비전 0과 빈 Agent ID를 사용한다. 바인딩과 전송 승인 기록의 변경은 각 명령에서 처리한다.
+
+| 증거 | 갱신 계약 |
+| --- | --- |
+| 동일한 전송 요청 | 확인된 실제 전송 시각 `SentAt`이 서로 다른 순간이면 거절한다. 미확인 시각을 채우고 `ATTEMPTED`를 `DELIVERED`로 보강할 수 있다. 생략된 시각은 기존 값을 유지한다. |
+| 별개 전송 요청 | 동급 또는 더 약한 증거를 받으면 기존 대표 기록을 유지한다. 더 강한 증거로 대표 기록을 교체할 때는 새 요청의 `SentAt`을 사용한다. 바인딩에는 대표 전송 증거 한 건을 저장한다. |
+| 요청 간 관계가 미확인 | 기존 증거에 확정된 `SentAt`을 잃을 수 있는 교체는 보류한다. 기존 `SentAt`이 비어 있으면 전달 확인으로 보강할 수 있다. 함께 받은 독립적인 접수나 종결 근거는 각 조건에 따라 반영한다. |
+| 접수 증거 | 확인된 `AcceptedAt`을 유지하고, 서로 다른 순간을 보고하면 거절한다. 미확인 시각은 채울 수 있다. |
+| `RunRef` | 조회·취소 참조를 추가할 수 있다. 동일 실행의 참조를 정정할 때는 교체 대상인 기존 참조도 함께 확인한다. 참조만으로 접수를 확정하지 않는다. |
+
+동일 요청 또는 별개 요청으로 검증된 관찰은 비교에 사용한 전송 증거를 최신 대표 기록과 대조한다. 같은 병합이 이미 반영됐거나 같은 사실을 재수신한 경우 갱신하지 않는다. 시각 비교에는 `time.Time.Equal`을 사용한다. 변경이 있을 때만 전달받은 Manager 시각으로 Attempt의 `UpdatedAt`을 설정하며, Attempt만 변경할 때는 Job 시각을 보존한다.
+
+### 종결 판정 후보
+
+| 근거 | 도메인 검증 |
+| --- | --- |
+| `NEVER_DISPATCHED` | 확정된 취소 의도와 미전송 근거로 실행 전 `CANCELLED` 후보를 만든다. 전송 가능 기록이나 전송·접수 증거가 이미 있으면 미전송 판정을 거절한다. |
+| `AGENT_START_BLOCKED` | 전송이 승인된 대상에서 미접수와 Agent의 신규 접수 차단을 확인하고, 취소 의도가 확정됐을 때 실행 전 `CANCELLED` 후보를 만든다. |
+| `PERMANENT_REJECTION` | 이전·지연 요청까지 미접수 및 신규 접수 불가가 확인된 실행 전 영구 거절을 검증한다. 원격 경로에는 기존 전송 승인이 필요하다. 먼저 저장한 취소 의도가 있으면 미실행 `CANCELLED`와 거절 사실을 함께 보존한다. |
+| `TERMINAL_OBSERVATION` | 기존 승인이 있는 바인딩의 종결 사실과 결과·사유를 검증한다. 첫 관찰이 종결이면 바로 종결 후보를 생성한다. |
+| `LOST_WITH_DELIVERY_EVIDENCE` | 기존 승인, 전송 시도·전달 또는 접수 증거, 원래 인스턴스 퇴역이나 기록 유실, 신규 접수 차단을 요구한다. |
+| `LOST_WITH_UNCERTAIN_DISPATCH` | 확인된 전송·접수 증거가 없는 기존 승인 바인딩에서 권위 있는 퇴역·신규 접수 차단·기록 복구 불가를 모두 요구한다. |
+
+신뢰할 수 있는 종결 보고를 확보했으면 유실보다 그 결과를 우선한다. 유실 판정은 해당 바인딩의 사실과 출처를 확인하며, 대조를 마쳐 사용할 종결 결과가 없고 필수 근거가 모두 확인됐을 때 후보를 반환한다. 근거가 부족하면 종결을 보류하고 독립적으로 확인한 실행 사실은 반영할 수 있다. 전달 근거가 있는 `LOST`에는 별도로 확인한 실제 종료 시각을 남길 수 있다.
+
+종결 재보고의 결과 또는 사유 상세가 정확히 같으면 값의 비교에 외부 판단이 필요하지 않다. 표현이 다를 때는 호출 경계에서 의미를 비교해 선택 입력인 `AttemptTerminalReport.Equivalence`에 `TerminalValueEquivalence`를 전달한다. 도메인은 판단의 `Target`, 종결 `Status`, `ReasonKind`와 `ReasonCode`, 비교에 사용한 `Confirmed`와 `Reported` 값이 모두 일치하는지 확인한다. 성공에서는 사유 종류와 코드가 빈 값이다. 값 부재와 빈 Payload는 구분한다. 상태·사유 종류와 코드·확정된 실제 시각 및 함께 들어온 근거의 모순도 검사한다. 이전 모델에서 유효하게 확정한 실행 전 종결의 동일 재보고는 기존 기록과 대조해 무변경으로 처리한다. 새 원격 종결에는 기존 전송 승인이 필요하다.
+
+후보의 중첩 값은 확정 스냅샷에서 분리한다. 무변경이나 오류에서는 저장 내용과 갱신 시각을 유지한다. Event 생성과 Job·Attempt·Event의 원자적 저장, 커밋 불확실성 대조 및 실제 발송은 후속 통합 단계에서 처리한다. [Job의 후보 반환 계약](job-state-machine.md#go-구현과-변경-후보) · [검증 범위](domain-invariants.md#attempt-상태-전이-후보의-검증-범위)
 
 ## Job과 Attempt의 유효한 상태 조합
 
