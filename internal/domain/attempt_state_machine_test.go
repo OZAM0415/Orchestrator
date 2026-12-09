@@ -3,6 +3,7 @@ package domain
 import (
 	"math"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 )
@@ -147,6 +148,56 @@ func TestPlanAttemptReselection(t *testing.T) {
 		if _, err := base.PlanAttemptReselection(first, "agent-2", AttemptReselectionProof{Target: first, Fact: fact}, at); err == nil {
 			t.Fatal("reselection accepted invalid or incomplete proof")
 		}
+	}
+	for _, tc := range []struct {
+		name, expected string
+		target         AgentInstanceID
+		at             time.Time
+	}{
+		{"missing new target", "INV-01 NewTarget:", "", at},
+		{"missing reselection time", "INV-13 At:", "agent-2", time.Time{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			candidate, err := base.PlanAttemptReselection(first, tc.target, proof, tc.at)
+			if err == nil || !strings.Contains(err.Error(), tc.expected) || !reflect.DeepEqual(candidate, Attempt{}) {
+				t.Fatalf("PlanAttemptReselection() = (%+v, %v), want empty candidate and %s", candidate, err, tc.expected)
+			}
+			if current, _ := base.CurrentAttempt(); !reflect.DeepEqual(current, original) {
+				t.Fatal("rejected reselection changed the original binding")
+			}
+		})
+	}
+}
+
+func TestAttemptBindingCommandsRequireStartingAttempt(t *testing.T) {
+	base := jobCommandFixture(t, JobQueued, AttemptCreated)
+	before := NewJobRecord(base.Job(), base.Attempts(), base.Events())
+	current, _ := base.CurrentAttempt()
+	ref := AttemptBindingRef{
+		AttemptRef:      AttemptRef{JobID: current.JobID, AttemptID: current.ID, Generation: current.Generation},
+		BindingRevision: 1,
+		AgentInstanceID: "agent-1",
+	}
+	at := current.UpdatedAt.Add(time.Second)
+	if err := base.CheckStartEligibility(current.ID, current.Generation); err != nil {
+		t.Fatalf("created attempt should be eligible for initial intent: %v", err)
+	}
+	want := "INV-17 CurrentAttempt.Status:"
+	candidate, changed, err := base.PlanAttemptDispatchAuthorization(ref, at)
+	if err == nil || !strings.Contains(err.Error(), want) || changed || !reflect.DeepEqual(candidate, Attempt{}) {
+		t.Fatalf("PlanAttemptDispatchAuthorization() = (%+v, %t, %v), want rejection before intent", candidate, changed, err)
+	}
+	proof := nonDispatchProof(ref, TerminationSource{Kind: TerminationSourceManager}, at)
+	candidate, err = base.PlanAttemptReselection(ref, "agent-2", proof, at)
+	if err == nil || !strings.Contains(err.Error(), want) || !reflect.DeepEqual(candidate, Attempt{}) {
+		t.Fatalf("PlanAttemptReselection() = (%+v, %v), want rejection before intent", candidate, err)
+	}
+	replay := RedispatchAssessment{Target: ref, Execution: base.Job().Execution, SafeToReplay: true}
+	if err := base.CheckAttemptRedispatch(ref, replay); err == nil || !strings.Contains(err.Error(), want) {
+		t.Fatalf("CheckAttemptRedispatch() = %v, want rejection before intent", err)
+	}
+	if !reflect.DeepEqual(base, before) {
+		t.Fatal("binding commands changed the record before intent")
 	}
 }
 

@@ -154,24 +154,66 @@ func TestAttemptObservationPendingTransmissionKeepsIndependentFacts(t *testing.T
 	}
 }
 
-func TestAttemptObservationRejectsStaleTransmissionComparison(t *testing.T) {
-	fixture := newRecordValidationSnapshot(domain.JobQueued, domain.AttemptStarting)
-	before := &fixture.attempts[0]
-	before.Bindings[0].Transmission = &domain.TransmissionEvidence{Kind: domain.TransmissionAttempted, ObservedAt: before.UpdatedAt}
-	prior := *before.Bindings[0].Transmission
-	prior.ObservedAt = prior.ObservedAt.Add(-time.Second)
-	record := fixture.record()
-	observation := domain.AttemptObservation{
-		Target: attemptReportTarget(*before),
-		Transmission: &domain.TransmissionObservation{
-			Evidence: domain.TransmissionEvidence{Kind: domain.TransmissionDelivered, ObservedAt: before.UpdatedAt},
-			Relation: domain.TransmissionSameRequest, ComparedWith: &prior,
-		},
+func TestAttemptObservationTransmissionComparisonGuards(t *testing.T) {
+	for _, tc := range []struct {
+		name, invariant, path string
+		change                func(*domain.AttemptBinding, *domain.TransmissionObservation)
+	}{
+		{name: "comparison with the current evidence"},
+		{"stale comparison", "INV-11", "Observation.Transmission.ComparedWith", func(_ *domain.AttemptBinding, obs *domain.TransmissionObservation) {
+			obs.ComparedWith.ObservedAt = obs.ComparedWith.ObservedAt.Add(-time.Second)
+		}},
+		{"unknown relationship with baseline", "INV-11", "Observation.Transmission.ComparedWith", func(_ *domain.AttemptBinding, obs *domain.TransmissionObservation) {
+			obs.Relation = domain.TransmissionRelationUnknown
+		}},
+		{"invalid relationship", "INV-11", "Observation.Transmission.Relation", func(_ *domain.AttemptBinding, obs *domain.TransmissionObservation) {
+			obs.Relation = domain.TransmissionRelation(255)
+		}},
+		{"same request without baseline", "INV-11", "Observation.Transmission.ComparedWith", func(_ *domain.AttemptBinding, obs *domain.TransmissionObservation) {
+			obs.ComparedWith = nil
+		}},
+		{"no recorded evidence for the baseline", "INV-11", "Observation.Transmission.ComparedWith", func(binding *domain.AttemptBinding, _ *domain.TransmissionObservation) {
+			binding.Transmission = nil
+		}},
+		{"baseline lacks observation time", "INV-13", "Transmission.ObservedAt", func(_ *domain.AttemptBinding, obs *domain.TransmissionObservation) {
+			obs.ComparedWith.ObservedAt = time.Time{}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fixture := newRecordValidationSnapshot(domain.JobQueued, domain.AttemptStarting)
+			attempt := &fixture.attempts[0]
+			at := attempt.UpdatedAt.Add(time.Second)
+			attempt.Bindings[0].Transmission = &domain.TransmissionEvidence{Kind: domain.TransmissionAttempted, ObservedAt: attempt.UpdatedAt}
+			compared := *attempt.Bindings[0].Transmission
+			observation := domain.AttemptObservation{
+				Target: attemptReportTarget(*attempt),
+				Transmission: &domain.TransmissionObservation{
+					Evidence: domain.TransmissionEvidence{Kind: domain.TransmissionDelivered, ObservedAt: at},
+					Relation: domain.TransmissionSameRequest, ComparedWith: &compared,
+				},
+			}
+			if tc.change != nil {
+				tc.change(&attempt.Bindings[0], observation.Transmission)
+			}
+			record := fixture.record()
+			if err := record.Validate(); err != nil {
+				t.Fatalf("invalid source record: %v", err)
+			}
+			_, candidate, effect, err := record.PlanAttemptObservation(observation, domain.RetryAssessment{}, at)
+			if tc.invariant != "" {
+				checkModelValidation(t, err, tc.invariant, tc.path)
+				if effect != domain.ObservationUnchanged || !reflect.DeepEqual(candidate, domain.Attempt{}) {
+					t.Fatalf("invalid comparison returned effect %v and candidate %+v", effect, candidate)
+				}
+			} else {
+				if err != nil || effect != domain.ObservationAttemptOnly || len(candidate.Bindings) != 1 {
+					t.Fatalf("valid comparison returned effect %v, candidate %+v, error %v", effect, candidate, err)
+				}
+				assertAttemptTransmission(t, candidate.Bindings[0].Transmission, domain.TransmissionDelivered, nil)
+			}
+			assertAttemptObservationRecord(t, record, fixture)
+		})
 	}
-	if _, _, effect, err := record.PlanAttemptObservation(observation, domain.RetryAssessment{}, before.UpdatedAt); err == nil || effect != domain.ObservationUnchanged {
-		t.Fatalf("stale comparison effect = %v, error = %v, want error", effect, err)
-	}
-	assertAttemptObservationRecord(t, record, fixture)
 }
 
 func TestAttemptObservationAdmissionPreservation(t *testing.T) {
