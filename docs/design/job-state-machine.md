@@ -57,19 +57,19 @@
 
 | API | 반환 계약과 검증 범위 |
 | --- | --- |
-| `PlanAttemptObservation` | 보고 시점의 소속·Attempt·세대·바인딩 번호·Agent 인스턴스를 대조한 뒤 Job 후보와 `ObservationEffect`를 반환한다. 효과는 무변경, Attempt만 반영, Job과 Attempt를 함께 반영으로 구분한다. 원래 바인딩의 발송 승인이 필요한 관찰은 확정된 레코드에서 그 승인을 확인한다. 후보가 새 바인딩이나 발송 승인을 추가해 조건을 충족할 수 없다. |
+| `PlanAttemptObservation` | 검증된 보고의 귀속을 확인하고 Job·Attempt 변경 후보와 `ObservationEffect`를 반환한다. 첫 접수나 종결로 Job의 상태가 바뀌면 기존 결과 매핑을 적용한다. |
 | `PlanCancelRequest` | 최초 취소 의도와 `CANCELLING` Job을 제안하며 기존 예약을 지운다. 반복 취소와 종결 Job의 취소 요청은 변경 없이 반환한다. |
 | `PlanCancelCompletion` | 이미 종결된 현재 Attempt를 승계한 `CANCELLING` Job의 `CANCELLED` 후보를 제안한다. 취소 중 처음 확정되는 종결은 `PlanAttemptObservation`으로 Job과 Attempt 결과를 함께 반영할 후보를 만든다. |
 | `PlanRetry` | 예약 도달, 현재 ID·세대, 잔여 횟수, 결과의 재시도 자격을 검사하고 새 `CREATED` Attempt와 현재 참조를 교체할 `QUEUED` Job을 반환한다. 증가 전 잔여 횟수를 검사하고 같은 Job에 이미 있는 ID를 거절한다. |
-| `CheckStartEligibility` | 현재 Attempt의 ID·세대와 취소 의도가 없는 `QUEUED` Job을 확인한다. 바인딩과 발송 승인 검사는 전송을 준비하는 통합 경계에서 수행한다. |
+| `CheckStartEligibility` | 현재 Attempt의 ID·세대와 취소 의도가 없는 `QUEUED` Job을 확인한다. Attempt 명령은 이 Job 검사를 공유하며 바인딩과 발송 전제를 추가로 확인한다. |
 
-`AttemptObservation`은 신뢰성 확인 및 Attempt 변경 검토가 끝난 도메인 입력이다. 실제 이력에 있는 이전 시도·바인딩의 보고, 동일 종결 보고, 종결 뒤 도착한 진행 보고는 기존 Job과 시각을 보존한다. 참조가 모순되거나 확정된 종결과 상충하면 오류로 구분한다. Attempt 정보만 바뀌는 경우에도 Job의 `UpdatedAt`을 유지한다. 바인딩 없는 로컬 미실행 취소는 `CANCELLING`의 현재 Attempt와 일치하며 `NEVER_DISPATCHED` 근거를 갖춰야 한다. 원격 증거의 진위와 결과의 의미상 동일성은 해당 계약을 아는 호출 경계에서 확인한다.
+`AttemptObservation`에는 원래 보고의 참조와 검증된 사실을 전달한다. 이전 입력의 `Proposed`와 전체 `Comparison`을 대체하며, 현재 확정 스냅샷에서 Attempt 변경과 효과를 계산한다. 발송 승인이 필요한 보고는 동일 바인딩의 기존 승인과 대조한다. 원격 증거의 진위와 모듈 결과의 의미상 비교는 해당 계약을 아는 호출 경계에서 수행한다. [Attempt 관찰 증거 갱신](attempt-state-machine.md#관찰-증거-갱신)
 
-미종결 Attempt에 대한 관찰 후보는 이미 확인한 Agent 접수 시각과 전달 확인을 보존해야 한다. 전송 증거 종류와 Manager 관찰 시각이 같은 기록에서는 확인된 실제 전송 시각을 삭제하면 거절한다. 미확인 접수 시각을 채우거나 전송 시도 증거를 전달 확인으로 보강할 수 있다. 시각은 시간대 표기와 관계없이 같은 순간인지 비교한다. 호출자가 미종결 관찰을 동일하다고 분류해도 확정 접수 시각과 충돌하면 거절한다. 동일한 종결 보고에서 선택적 실제 시각이 생략되면 기존 기록을 그대로 반환한다. 재전송의 실제 시각 처리와 전송 관찰 병합의 세부 규칙은 후속 Attempt 상태 머신에서 다룬다.
+`ObservationUnchanged`는 기존 Job 사본과 빈 Attempt 후보를 반환한다. 실제 이력에 있는 이전 보고, 동일 종결 보고, 종결 뒤 도착한 진행 보고에는 이 효과를 적용한다. `ObservationAttemptOnly`는 Job의 `UpdatedAt`을 보존하고 Attempt 후보를 반환한다. `ObservationJobAndAttempt`는 두 후보를 같은 변경에 반영해야 한다. 알려진 참조와 모순되거나 확정 종결과 상충하는 보고는 오류를 반환한다.
 
 실패별 재시도 분류가 필요한 명령은 `RetryAssessment`를 받는다. 판단은 저장된 정책 버전과 동일한 Job·Attempt·세대·종결 결과에 귀속되어야 한다. 신규 예약의 기준은 해당 Attempt의 종결 판정 시각이며, 저장된 `Delay`를 적용한다. 확정된 `LOST`에는 ADR 0006의 잔여 횟수 규칙을 적용한다.
 
-후보 생성에서 오류가 반환되면 해당 후보를 폐기한다. 초기 생성의 두 Event는 이 함수가 조립한다. 다른 명령의 관련 Event는 후속 Domain Integration이 필요한 Attempt 후보와 함께 조립하고 `JobRecord.Validate()`로 확인한다. Scheduler와 State Store는 실제 예약 도달의 실행 처리와 최신 상태의 원자적 확정을 담당한다. [도메인 불변 조건과 통합 경계](domain-invariants.md#job-상태-전이-후보의-검증-범위)
+후보 생성에서 오류가 반환되면 두 후보를 폐기한다. 초기 생성의 두 Event는 `NewInitialJobRecord`가 조립한다. 그 외 변경은 후속 Domain Integration에서 Job·Attempt·관련 Event를 조립하고 `JobRecord.Validate()`로 확인한다. Scheduler와 State Store는 실제 예약 도달의 실행 처리와 최신 상태의 원자적 확정을 담당한다. [도메인 불변 조건과 통합 경계](domain-invariants.md#job-상태-전이-후보의-검증-범위)
 
 ## Trigger, Guard 및 원자적 변경
 

@@ -10,22 +10,24 @@ import (
 
 func TestPlanAttemptObservationDirectCompletion(t *testing.T) {
 	fixture := newRecordValidationSnapshot(domain.JobQueued, domain.AttemptStarting)
+	current := fixture.attempts[0]
 	record := fixture.record()
-	proposed := observationAttempt(fixture.attempts[0], domain.AttemptSucceeded)
-	at := proposed.Termination.DecidedAt
-	job, effect, err := record.PlanAttemptObservation(newAttemptObservation(proposed), domain.RetryAssessment{}, at)
+	at := current.UpdatedAt.Add(time.Minute)
+	report := jobTerminalObservation(current, domain.AttemptSucceeded, at)
+	job, attempt, effect, err := record.PlanAttemptObservation(report, domain.RetryAssessment{}, at)
 	if err != nil || effect != domain.ObservationJobAndAttempt || job.Status != domain.JobSucceeded ||
-		job.FinalizedAt == nil || !job.FinalizedAt.Equal(at) || !job.UpdatedAt.Equal(at) {
-		t.Fatalf("completion = (%+v, %v, %v), want a direct successful transition", job, effect, err)
+		attempt.Status != domain.AttemptSucceeded || attempt.Bindings[0].Admission != nil ||
+		job.FinalizedAt == nil || !job.FinalizedAt.Equal(at) || !attempt.Termination.DecidedAt.Equal(at) {
+		t.Fatalf("completion = (%+v, %+v, %v, %v), want direct successful transition", job, attempt, effect, err)
 	}
 	if err := domain.NewJobRecord(job, record.Attempts(), record.Events()).Validate(); err == nil {
 		t.Fatal("a job candidate alone should not form a valid completed snapshot")
 	}
 	events := append(record.Events(), domain.Event{
-		ID: "result", JobID: job.ID, AttemptID: &proposed.ID,
-		Kind: domain.EventJobStatusChanged, JobStatus: job.Status, AttemptStatus: proposed.Status, RecordedAt: at,
+		ID: "result", JobID: job.ID, AttemptID: &attempt.ID,
+		Kind: domain.EventJobStatusChanged, JobStatus: job.Status, AttemptStatus: attempt.Status, RecordedAt: at,
 	})
-	if err := domain.NewJobRecord(job, []domain.Attempt{proposed}, events).Validate(); err != nil {
+	if err := domain.NewJobRecord(job, []domain.Attempt{attempt}, events).Validate(); err != nil {
 		t.Fatalf("assembled terminal snapshot: %v", err)
 	}
 	*job.FinalizedAt = time.Time{}
@@ -35,358 +37,79 @@ func TestPlanAttemptObservationDirectCompletion(t *testing.T) {
 	}
 }
 
-func TestPlanAttemptObservationRejectsInvalidIdentityAndBindings(t *testing.T) {
-	for _, tt := range []struct {
-		name   string
-		change func(*recordValidationSnapshot, *domain.AttemptObservation)
-	}{
-		{"different job", func(_ *recordValidationSnapshot, obs *domain.AttemptObservation) { obs.JobID = "foreign" }},
-		{"future generation", func(_ *recordValidationSnapshot, obs *domain.AttemptObservation) { obs.Generation++ }},
-		{"unknown attempt", func(_ *recordValidationSnapshot, obs *domain.AttemptObservation) { obs.AttemptID = "unknown" }},
-		{"another reported agent", func(_ *recordValidationSnapshot, obs *domain.AttemptObservation) { obs.AgentInstanceID = "agent-2" }},
-		{"future binding", func(_ *recordValidationSnapshot, obs *domain.AttemptObservation) { obs.BindingRevision++ }},
-		{"other candidate job", func(_ *recordValidationSnapshot, obs *domain.AttemptObservation) { obs.Proposed.JobID = "foreign" }},
-		{"other candidate attempt", func(_ *recordValidationSnapshot, obs *domain.AttemptObservation) { obs.Proposed.ID = "other" }},
-		{"other candidate generation", func(_ *recordValidationSnapshot, obs *domain.AttemptObservation) { obs.Proposed.Generation++ }},
-		{"reselected candidate", func(_ *recordValidationSnapshot, obs *domain.AttemptObservation) {
-			obs.Proposed.Bindings[0].AgentInstanceID = "agent-2"
-		}},
-		{"candidate changed authorized time", func(_ *recordValidationSnapshot, obs *domain.AttemptObservation) {
-			obs.Proposed.Bindings[0].DispatchAuthorizedAt = snapshotPointer(obs.Proposed.CreatedAt.Add(5 * time.Second))
-		}},
-		{"candidate added authorization", func(f *recordValidationSnapshot, _ *domain.AttemptObservation) {
-			f.attempts[0].Bindings[0].DispatchAuthorizedAt = nil
-		}},
-		{"remote completion from created", func(f *recordValidationSnapshot, _ *domain.AttemptObservation) {
-			f.attempts[0].Status = domain.AttemptCreated
-			f.attempts[0].Bindings = nil
-		}},
-	} {
-		t.Run(tt.name, func(t *testing.T) {
-			fixture := newRecordValidationSnapshot(domain.JobQueued, domain.AttemptStarting)
-			observation := newAttemptObservation(observationAttempt(fixture.attempts[0], domain.AttemptSucceeded))
-			tt.change(&fixture, &observation)
+func TestPlanAttemptObservationRejectsNoConfirmedAuthorization(t *testing.T) {
+	for _, start := range []domain.AttemptStatus{domain.AttemptCreated, domain.AttemptStarting} {
+		t.Run(string(start), func(t *testing.T) {
+			fixture := newRecordValidationSnapshot(domain.JobQueued, start)
+			at := fixture.job.UpdatedAt.Add(time.Minute)
+			report := jobTerminalObservation(fixture.attempts[0], domain.AttemptSucceeded, at)
+			if start == domain.AttemptStarting {
+				fixture.attempts[0].Bindings[0].DispatchAuthorizedAt = nil
+			}
 			record := fixture.record()
 			if err := record.Validate(); err != nil {
-				t.Fatalf("test fixture: %v", err)
+				t.Fatalf("invalid fixture: %v", err)
 			}
-			if _, _, err := record.PlanAttemptObservation(observation, domain.RetryAssessment{}, fixture.job.UpdatedAt); err == nil {
-				t.Fatal("invalid observation should be rejected")
+			if _, _, _, err := record.PlanAttemptObservation(report, domain.RetryAssessment{}, at); err == nil {
+				t.Fatal("remote completion without confirmed authorization was accepted")
 			}
-			if !reflect.DeepEqual(record.Job(), fixture.job) || !reflect.DeepEqual(record.Attempts(), fixture.attempts) {
-				t.Fatal("rejected observation changed the snapshot")
-			}
-		})
-	}
-}
-
-func TestPlanAttemptObservationEarlierHistory(t *testing.T) {
-	t.Run("previous attempt", func(t *testing.T) {
-		fixture := newRecordValidationHistory()
-		observation := newAttemptObservation(fixture.attempts[0])
-		record := fixture.record()
-		job, effect, err := record.PlanAttemptObservation(observation, domain.RetryAssessment{}, time.Time{})
-		if err != nil || effect != domain.ObservationUnchanged || !reflect.DeepEqual(job, fixture.job) {
-			t.Fatalf("earlier observation = (%+v, %v, %v), want unchanged", job, effect, err)
-		}
-		observation.AttemptID = "unused-id"
-		observation.Proposed.ID = observation.AttemptID
-		if _, _, err := record.PlanAttemptObservation(observation, domain.RetryAssessment{}, time.Time{}); err == nil {
-			t.Fatal("unknown attempt with an earlier generation should be rejected")
-		}
-	})
-
-	t.Run("previous binding with the same agent", func(t *testing.T) {
-		fixture := newRecordValidationSnapshot(domain.JobQueued, domain.AttemptStarting)
-		previous := fixture.attempts[0].Bindings[0]
-		previous.DispatchAuthorizedAt = nil
-		latest := fixture.attempts[0].Bindings[0]
-		latest.Revision = 3
-		fixture.attempts[0].Bindings = []domain.AttemptBinding{previous, latest}
-		record := fixture.record()
-		candidate := observationAttempt(fixture.attempts[0], domain.AttemptSucceeded)
-		observation := newAttemptObservation(candidate)
-		job, effect, err := record.PlanAttemptObservation(observation, domain.RetryAssessment{}, candidate.UpdatedAt)
-		if err != nil || effect != domain.ObservationJobAndAttempt || job.Status != domain.JobSucceeded {
-			t.Fatalf("current binding observation = (%+v, %v, %v), want a job transition", job, effect, err)
-		}
-		candidate.Bindings = candidate.Bindings[1:]
-		candidate.Bindings[0].Revision = 1
-		candidate.Termination.Evidence.BindingRevision = 1
-		observation = newAttemptObservation(candidate)
-		job, effect, err = record.PlanAttemptObservation(observation, domain.RetryAssessment{}, time.Time{})
-		if err != nil || effect != domain.ObservationUnchanged || !reflect.DeepEqual(job, fixture.job) {
-			t.Fatalf("earlier binding observation = (%+v, %v, %v), want unchanged", job, effect, err)
-		}
-		observation.BindingRevision = 2
-		observation.Proposed.Bindings[0].Revision = 2
-		observation.Proposed.Termination.Evidence.BindingRevision = 2
-		if _, _, err := record.PlanAttemptObservation(observation, domain.RetryAssessment{}, time.Time{}); err == nil {
-			t.Fatal("missing previous binding revision should be rejected")
-		}
-	})
-}
-
-func TestPlanAttemptObservationRejectsChangedBindingHistory(t *testing.T) {
-	fixture := newRecordValidationSnapshot(domain.JobQueued, domain.AttemptStarting)
-	confirmed := &fixture.attempts[0]
-	latest := confirmed.Bindings[0]
-	latest.Revision = 3
-	confirmed.Bindings = []domain.AttemptBinding{
-		{Revision: 1, AgentInstanceID: "previous-agent", IntentRecordedAt: confirmed.CreatedAt}, latest,
-	}
-	record := fixture.record()
-	for _, tt := range []struct {
-		name   string
-		mutate func(*domain.Attempt)
-	}{
-		{"previous binding changed", func(a *domain.Attempt) {
-			a.Bindings[0].AgentInstanceID = "fabricated-agent"
-		}},
-		{"binding inserted into history", func(a *domain.Attempt) {
-			inserted := a.Bindings[0]
-			inserted.Revision = 2
-			a.Bindings = []domain.AttemptBinding{a.Bindings[0], inserted, a.Bindings[1]}
-		}},
-		{"latest dispatch authorization removed", func(a *domain.Attempt) { a.Bindings[1].DispatchAuthorizedAt = nil }},
-	} {
-		t.Run(tt.name, func(t *testing.T) {
-			candidate := observationAttempt(*confirmed, domain.AttemptStarting)
-			tt.mutate(&candidate)
-			if err := candidate.Validate(); err != nil {
-				t.Fatalf("candidate model by itself must be valid: %v", err)
-			}
-			_, _, err := record.PlanAttemptObservation(newAttemptObservation(candidate), domain.RetryAssessment{}, candidate.UpdatedAt)
-			requireRecordViolation(t, err, "INV-17", "Bindings")
-		})
-	}
-}
-
-func TestPlanAttemptObservationIgnoresBindingTimestampRepresentation(t *testing.T) {
-	zone := time.FixedZone("other offset", 9*60*60)
-	t.Run("prior binding keeps the same intent instant", func(t *testing.T) {
-		fixture := newRecordValidationSnapshot(domain.JobQueued, domain.AttemptStarting)
-		confirmed := &fixture.attempts[0]
-		latest := confirmed.Bindings[0]
-		latest.Revision = 3
-		confirmed.Bindings = []domain.AttemptBinding{
-			{Revision: 1, AgentInstanceID: "previous-agent", IntentRecordedAt: confirmed.CreatedAt}, latest,
-		}
-		candidate := observationAttempt(*confirmed, domain.AttemptSucceeded)
-		candidate.Bindings[0].IntentRecordedAt = candidate.Bindings[0].IntentRecordedAt.In(zone)
-		if _, effect, err := fixture.record().PlanAttemptObservation(newAttemptObservation(candidate), domain.RetryAssessment{}, candidate.UpdatedAt); err != nil || effect != domain.ObservationJobAndAttempt {
-			t.Fatalf("equivalent prior binding blocked the transition: (%v, %v)", effect, err)
-		}
-	})
-
-	t.Run("current binding represents the same confirmed facts", func(t *testing.T) {
-		fixture := newRecordValidationSnapshot(domain.JobRunning, domain.AttemptRunning)
-		confirmed := &fixture.attempts[0]
-		binding := &confirmed.Bindings[0]
-		binding.Transmission = &domain.TransmissionEvidence{
-			Kind: domain.TransmissionDelivered, ObservedAt: confirmed.UpdatedAt, SentAt: binding.DispatchAuthorizedAt,
-		}
-		binding.Admission.AcceptedAt = &confirmed.CreatedAt
-		candidate := observationAttempt(*confirmed, domain.AttemptRunning)
-		proposed := &candidate.Bindings[0]
-		proposed.IntentRecordedAt = proposed.IntentRecordedAt.In(zone)
-		proposed.DispatchAuthorizedAt = snapshotPointer(proposed.DispatchAuthorizedAt.In(zone))
-		proposed.Transmission = &domain.TransmissionEvidence{
-			Kind: binding.Transmission.Kind, ObservedAt: binding.Transmission.ObservedAt.In(zone), SentAt: proposed.DispatchAuthorizedAt,
-		}
-		proposed.Admission = &domain.AdmissionEvidence{
-			Kind: binding.Admission.Kind, ObservedAt: binding.Admission.ObservedAt.In(zone), AcceptedAt: snapshotPointer(confirmed.CreatedAt.In(zone)),
-		}
-		if _, effect, err := fixture.record().PlanAttemptObservation(newAttemptObservation(candidate), domain.RetryAssessment{}, time.Time{}); err != nil || effect != domain.ObservationUnchanged {
-			t.Fatalf("equivalent binding evidence prompted a change: (%v, %v)", effect, err)
-		}
-	})
-}
-
-func TestPlanAttemptObservationRejectsChangingConfirmedEvidence(t *testing.T) {
-	fixture := newRecordValidationSnapshot(domain.JobRunning, domain.AttemptRunning)
-	confirmed := &fixture.attempts[0]
-	binding := &confirmed.Bindings[0]
-	binding.Admission.AcceptedAt = snapshotPointer(confirmed.CreatedAt.Add(2 * time.Second))
-	binding.Transmission = &domain.TransmissionEvidence{
-		Kind: domain.TransmissionDelivered, ObservedAt: confirmed.UpdatedAt,
-		SentAt: snapshotPointer(confirmed.CreatedAt.Add(time.Second)),
-	}
-	record := fixture.record()
-	for _, tc := range []struct {
-		name       string
-		status     domain.AttemptStatus
-		comparison domain.ObservationComparison
-		change     func(*domain.AttemptBinding)
-	}{
-		{"terminal candidate changes accepted time", domain.AttemptSucceeded, domain.ObservationNew, func(b *domain.AttemptBinding) {
-			b.Admission.AcceptedAt = snapshotPointer(b.Admission.AcceptedAt.Add(time.Second))
-		}},
-		{"terminal candidate drops accepted time", domain.AttemptSucceeded, domain.ObservationNew, func(b *domain.AttemptBinding) {
-			b.Admission.AcceptedAt = nil
-		}},
-		{"terminal candidate downgrades confirmed delivery", domain.AttemptSucceeded, domain.ObservationNew, func(b *domain.AttemptBinding) {
-			b.Transmission.Kind = domain.TransmissionAttempted
-		}},
-		{"terminal candidate drops send time", domain.AttemptSucceeded, domain.ObservationNew, func(b *domain.AttemptBinding) {
-			b.Transmission.SentAt = nil
-			b.Transmission.ObservedAt = b.Transmission.ObservedAt.In(time.FixedZone("another timezone", 9*60*60))
-		}},
-		{"equivalent progress changes accepted time", domain.AttemptRunning, domain.ObservationEquivalent, func(b *domain.AttemptBinding) {
-			b.Admission.AcceptedAt = snapshotPointer(b.Admission.AcceptedAt.Add(time.Second))
-		}},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			before, _ := record.CurrentAttempt()
-			candidate := observationAttempt(before, tc.status)
-			tc.change(&candidate.Bindings[0])
-			if err := candidate.Validate(); err != nil {
-				t.Fatalf("candidate must be independently valid: %v", err)
-			}
-			obs := newAttemptObservation(candidate)
-			obs.Comparison = tc.comparison
-			if _, effect, err := record.PlanAttemptObservation(obs, domain.RetryAssessment{}, candidate.UpdatedAt); err == nil || effect != domain.ObservationUnchanged {
-				t.Fatalf("PlanAttemptObservation = (%v, %v), want rejection of the proposed evidence change", effect, err)
-			}
-			if !reflect.DeepEqual(record.Job(), fixture.job) || !reflect.DeepEqual(record.Attempts(), fixture.attempts) ||
-				!reflect.DeepEqual(record.Events(), fixture.events) {
-				t.Fatal("rejected evidence changed the confirmed record")
+			if !reflect.DeepEqual(record.Attempts(), fixture.attempts) {
+				t.Fatal("rejected observation changed the original attempt")
 			}
 		})
 	}
 }
 
-func TestPlanAttemptObservationMayEnrichConfirmedEvidence(t *testing.T) {
-	fixture := newRecordValidationSnapshot(domain.JobRunning, domain.AttemptRunning)
-	confirmed := &fixture.attempts[0]
-	binding := &confirmed.Bindings[0]
-	binding.Transmission = &domain.TransmissionEvidence{
-		Kind: domain.TransmissionAttempted, ObservedAt: confirmed.UpdatedAt,
-		SentAt: snapshotPointer(confirmed.CreatedAt.Add(time.Second)),
-	}
-	record := fixture.record()
-	before, _ := record.CurrentAttempt()
-	proposed := observationAttempt(before, domain.AttemptRunning)
-	newBinding := &proposed.Bindings[0]
-	newBinding.Transmission.Kind = domain.TransmissionDelivered
-	newBinding.Transmission.ObservedAt = proposed.UpdatedAt
-	newBinding.Admission.AcceptedAt = snapshotPointer(confirmed.CreatedAt.Add(2 * time.Second))
-	job, effect, err := record.PlanAttemptObservation(newAttemptObservation(proposed), domain.RetryAssessment{}, proposed.UpdatedAt)
-	if err != nil || effect != domain.ObservationAttemptOnly || !reflect.DeepEqual(job, fixture.job) {
-		t.Fatalf("enriched facts = (%+v, %v, %v), want an attempt-only change", job, effect, err)
-	}
-	if !reflect.DeepEqual(record.Attempts(), fixture.attempts) {
-		t.Fatal("planning enriched facts changed the confirmed attempt")
-	}
-	latest := domain.NewJobRecord(job, []domain.Attempt{proposed}, record.Events())
-	if err := latest.Validate(); err != nil {
-		t.Fatalf("assembled enriched facts failed validation: %v", err)
-	}
-	unchanged, _ := latest.CurrentAttempt()
-	repeat := newAttemptObservation(unchanged)
-	repeat.Comparison = domain.ObservationEquivalent
-	zone := time.FixedZone("another timezone", 9*60*60)
-	repeat.Proposed.Bindings[0].Admission.AcceptedAt = snapshotPointer(unchanged.Bindings[0].Admission.AcceptedAt.In(zone))
-	repeat.Proposed.Bindings[0].Transmission.SentAt = snapshotPointer(unchanged.Bindings[0].Transmission.SentAt.In(zone))
-	if repeated, effect, err := latest.PlanAttemptObservation(repeat, domain.RetryAssessment{}, time.Time{}); err != nil || effect != domain.ObservationUnchanged || !reflect.DeepEqual(repeated, job) {
-		t.Fatalf("equivalent evidence = (%+v, %v, %v), want unchanged", repeated, effect, err)
-	}
-	terminal := observationAttempt(proposed, domain.AttemptSucceeded)
-	if next, effect, err := latest.PlanAttemptObservation(newAttemptObservation(terminal), domain.RetryAssessment{}, terminal.UpdatedAt); err != nil || effect != domain.ObservationJobAndAttempt || next.Status != domain.JobSucceeded {
-		t.Fatalf("terminal candidate retaining established evidence = (%+v, %v, %v)", next, effect, err)
-	}
-}
-
-func TestPlanAttemptObservationAlreadyTerminal(t *testing.T) {
-	fixture := newRecordValidationSnapshot(domain.JobRetryWait, domain.AttemptFailed)
-	fixture.attempts[0].Termination.AgentEndedAt = &fixture.attempts[0].UpdatedAt
-	fixture.attempts[0].Bindings[0].Admission = &domain.AdmissionEvidence{
-		Kind: domain.AdmissionAccepted, ObservedAt: fixture.attempts[0].CreatedAt, AcceptedAt: &fixture.attempts[0].CreatedAt,
-	}
-	fixture.attempts[0].Bindings[0].Transmission = &domain.TransmissionEvidence{
-		Kind: domain.TransmissionDelivered, ObservedAt: fixture.attempts[0].UpdatedAt, SentAt: &fixture.attempts[0].CreatedAt,
-	}
-	record := fixture.record()
+func TestPlanAttemptObservationEarlierAttempt(t *testing.T) {
+	fixture := newRecordValidationHistory()
 	current := fixture.attempts[0]
-	for _, tt := range []struct {
-		name       string
-		status     domain.AttemptStatus
-		comparison domain.ObservationComparison
-		mutate     func(*domain.Attempt)
-		wantErr    bool
-	}{
-		{"same result", domain.AttemptFailed, domain.ObservationEquivalent, nil, false},
-		{"conflicting result", domain.AttemptFailed, domain.ObservationConflicting, nil, true},
-		{"same classification different status", domain.AttemptTimedOut, domain.ObservationEquivalent, nil, true},
-		{"same classification different reason code", domain.AttemptFailed, domain.ObservationEquivalent, func(a *domain.Attempt) {
-			a.Termination.Reason.Code = "different-reason"
-		}, true},
-		{"same classification different known execution end", domain.AttemptFailed, domain.ObservationEquivalent, func(a *domain.Attempt) {
-			a.Termination.AgentEndedAt = &a.UpdatedAt
-		}, true},
-		{"same classification different known admission time", domain.AttemptFailed, domain.ObservationEquivalent, func(a *domain.Attempt) {
-			a.Bindings[0].Admission = &domain.AdmissionEvidence{Kind: domain.AdmissionAccepted, ObservedAt: a.UpdatedAt, AcceptedAt: &a.UpdatedAt}
-		}, true},
-		{"same result omits actual times", domain.AttemptFailed, domain.ObservationEquivalent, func(a *domain.Attempt) {
-			a.Bindings[0].Admission = &domain.AdmissionEvidence{Kind: domain.AdmissionAccepted, ObservedAt: a.UpdatedAt}
-			transmission := *a.Bindings[0].Transmission
-			transmission.SentAt = nil
-			a.Bindings[0].Transmission = &transmission
-			a.Termination.AgentEndedAt = nil
-		}, false},
-		{"late progress", domain.AttemptRunning, domain.ObservationNew, nil, false},
-	} {
-		t.Run(tt.name, func(t *testing.T) {
-			candidate := observationAttempt(current, tt.status)
-			if tt.mutate != nil {
-				tt.mutate(&candidate)
-			}
-			observation := newAttemptObservation(candidate)
-			observation.Comparison = tt.comparison
-			job, effect, err := record.PlanAttemptObservation(observation, domain.RetryAssessment{}, time.Time{})
-			if (err != nil) != tt.wantErr {
-				t.Fatalf("PlanAttemptObservation error = %v, want error %v", err, tt.wantErr)
-			}
-			if !tt.wantErr && (effect != domain.ObservationUnchanged || !reflect.DeepEqual(job, fixture.job)) {
-				t.Fatalf("PlanAttemptObservation = (%+v, %v), want unchanged", job, effect)
-			}
-			if job.RetrySchedule != nil {
-				job.RetrySchedule.NotBefore = time.Time{}
-			}
-			if !reflect.DeepEqual(record.Job(), fixture.job) || !reflect.DeepEqual(record.Attempts(), fixture.attempts) {
-				t.Fatal("terminal record was changed")
-			}
-		})
+	report := jobTerminalObservation(current, domain.AttemptFailed, current.UpdatedAt)
+	record := fixture.record()
+	job, attempt, effect, err := record.PlanAttemptObservation(report, domain.RetryAssessment{}, time.Time{})
+	if err != nil || effect != domain.ObservationUnchanged || attempt.ID != "" || !reflect.DeepEqual(job, fixture.job) {
+		t.Fatalf("previous attempt = (%+v, %+v, %v, %v), want unchanged", job, attempt, effect, err)
+	}
+	report.Target.AttemptID = "unused-id"
+	if _, _, _, err := record.PlanAttemptObservation(report, domain.RetryAssessment{}, time.Time{}); err == nil {
+		t.Fatal("unknown attempt with an earlier generation should be rejected")
 	}
 }
 
 func TestPlanAttemptObservationAdmissionAndAttemptOnlyEffect(t *testing.T) {
-	for _, tt := range []struct {
-		start  domain.JobStatus
+	for _, test := range []struct {
+		job    domain.JobStatus
 		want   domain.JobStatus
 		effect domain.ObservationEffect
 	}{
 		{domain.JobQueued, domain.JobRunning, domain.ObservationJobAndAttempt},
 		{domain.JobCancelling, domain.JobCancelling, domain.ObservationAttemptOnly},
 	} {
-		t.Run(string(tt.start), func(t *testing.T) {
-			fixture := newRecordValidationSnapshot(tt.start, domain.AttemptStarting)
+		t.Run(string(test.job), func(t *testing.T) {
+			fixture := newRecordValidationSnapshot(test.job, domain.AttemptStarting)
 			record := fixture.record()
-			candidate := observationAttempt(fixture.attempts[0], domain.AttemptRunning)
-			observation := newAttemptObservation(candidate)
-			if _, _, err := record.PlanAttemptObservation(observation, domain.RetryAssessment{}, time.Time{}); err == nil {
-				t.Fatal("admission change with a zero manager time should be rejected")
+			current := fixture.attempts[0]
+			at := current.UpdatedAt.Add(time.Minute)
+			report := domain.AttemptObservation{
+				Target:    jobObservationTarget(current),
+				Admission: &domain.AdmissionEvidence{Kind: domain.AdmissionAccepted, ObservedAt: at},
 			}
-			job, effect, err := record.PlanAttemptObservation(observation, domain.RetryAssessment{}, candidate.UpdatedAt)
-			if err != nil || job.Status != tt.want || effect != tt.effect {
-				t.Fatalf("admission observation = (%+v, %v, %v), want %s and effect %v", job, effect, err, tt.want, tt.effect)
+			if _, _, _, err := record.PlanAttemptObservation(report, domain.RetryAssessment{}, time.Time{}); err == nil {
+				t.Fatal("admission change with a zero Manager time should be rejected")
 			}
-			if tt.effect == domain.ObservationAttemptOnly && !reflect.DeepEqual(job, fixture.job) {
+			job, attempt, effect, err := record.PlanAttemptObservation(report, domain.RetryAssessment{}, at)
+			if err != nil || job.Status != test.want || attempt.Status != domain.AttemptRunning || effect != test.effect {
+				t.Fatalf("admission observation = (%+v, %+v, %v, %v), want %s and effect %v", job, attempt, effect, err, test.want, test.effect)
+			}
+			if effect == domain.ObservationAttemptOnly && !reflect.DeepEqual(job, fixture.job) {
 				t.Fatal("attempt-only change changed job fields")
 			}
-			assembled := domain.NewJobRecord(job, []domain.Attempt{candidate}, record.Events())
+			assembled := domain.NewJobRecord(job, []domain.Attempt{attempt}, record.Events())
 			if err := assembled.Validate(); err != nil {
 				t.Fatalf("assembled observation failed validation: %v", err)
+			}
+			report.Admission.ObservedAt = at.Add(time.Minute)
+			if _, _, effect, err := assembled.PlanAttemptObservation(report, domain.RetryAssessment{}, time.Time{}); err != nil || effect != domain.ObservationUnchanged {
+				t.Fatalf("same admission facts = (%v, %v), want unchanged", effect, err)
 			}
 			if job.CancelRequestedAt != nil {
 				*job.CancelRequestedAt = time.Time{}
@@ -394,21 +117,12 @@ func TestPlanAttemptObservationAdmissionAndAttemptOnlyEffect(t *testing.T) {
 			if !reflect.DeepEqual(record.Job(), fixture.job) {
 				t.Fatal("job candidate changed the confirmed cancellation intent")
 			}
-			same := observationAttempt(candidate, domain.AttemptRunning)
-			if _, effect, err := assembled.PlanAttemptObservation(newAttemptObservation(same), domain.RetryAssessment{}, time.Time{}); err != nil || effect != domain.ObservationUnchanged {
-				t.Fatalf("same facts at a different observation time = (%v, %v), want unchanged", effect, err)
-			}
-			regressed := observationAttempt(candidate, domain.AttemptStarting)
-			regressed.Bindings[0].Admission = nil
-			if _, _, err := assembled.PlanAttemptObservation(newAttemptObservation(regressed), domain.RetryAssessment{}, candidate.UpdatedAt); err == nil {
-				t.Fatal("a running attempt must reject a return to STARTING")
-			}
 		})
 	}
 }
 
 func TestPlanAttemptObservationTerminalJobOutcome(t *testing.T) {
-	for _, tt := range []struct {
+	for _, test := range []struct {
 		name     string
 		attempt  domain.AttemptStatus
 		budget   int64
@@ -427,135 +141,285 @@ func TestPlanAttemptObservationTerminalJobOutcome(t *testing.T) {
 		{"lost and remaining attempts", domain.AttemptLost, 2, domain.RetryUnassessed, domain.JobRetryWait},
 		{"lost without budget", domain.AttemptLost, 1, domain.RetryUnassessed, domain.JobFailed},
 	} {
-		t.Run(tt.name, func(t *testing.T) {
+		t.Run(test.name, func(t *testing.T) {
 			fixture := newRecordValidationSnapshot(domain.JobQueued, domain.AttemptStarting)
-			fixture.job.RetryPolicy.MaxAttempts = tt.budget
-			candidate := observationAttempt(fixture.attempts[0], tt.attempt)
-			retry := assessmentForObservation(fixture.job, candidate, tt.decision)
-			at := candidate.UpdatedAt.Add(time.Second)
+			fixture.job.RetryPolicy.MaxAttempts = test.budget
+			current := fixture.attempts[0]
+			at := current.UpdatedAt.Add(time.Minute)
+			report := jobTerminalObservation(current, test.attempt, at.Add(-time.Second))
+			retry := domain.RetryAssessment{}
+			if test.decision != domain.RetryUnassessed {
+				retry = jobObservationRetry(fixture.job, current, test.attempt, *report.Terminal.Reason, test.decision)
+			}
 			record := fixture.record()
-			job, effect, err := record.PlanAttemptObservation(newAttemptObservation(candidate), retry, at)
-			if tt.want == "" {
+			job, attempt, effect, err := record.PlanAttemptObservation(report, retry, at)
+			if test.want == "" {
 				if err == nil {
 					t.Fatal("expected an error for a missing retry assessment")
 				}
 				return
 			}
-			if err != nil || effect != domain.ObservationJobAndAttempt || job.Status != tt.want {
-				t.Fatalf("terminal observation = (%+v, %v, %v), want %s", job, effect, err, tt.want)
+			if err != nil || effect != domain.ObservationJobAndAttempt || job.Status != test.want || attempt.Status != test.attempt {
+				t.Fatalf("terminal observation = (%+v, %+v, %v, %v), want %s / %s", job, attempt, effect, err, test.want, test.attempt)
 			}
-			if tt.want == domain.JobRetryWait {
-				decided := candidate.Termination.DecidedAt
-				if job.RetrySchedule == nil || !job.RetrySchedule.DecidedAt.Equal(decided) ||
-					!job.RetrySchedule.NotBefore.Equal(decided.Add(fixture.job.RetryPolicy.Delay)) {
-					t.Fatalf("retry schedule = %+v, want original decision time and stored delay", job.RetrySchedule)
+			if test.want == domain.JobRetryWait {
+				if job.RetrySchedule == nil || !job.RetrySchedule.DecidedAt.Equal(at) ||
+					!job.RetrySchedule.NotBefore.Equal(at.Add(fixture.job.RetryPolicy.Delay)) {
+					t.Fatalf("retry schedule = %+v, want Manager decision time and stored delay", job.RetrySchedule)
 				}
 			}
-			if err := domain.NewJobRecord(job, []domain.Attempt{candidate}, record.Events()).Validate(); err != nil {
+			assembled := domain.NewJobRecord(job, []domain.Attempt{attempt}, record.Events())
+			if err := assembled.Validate(); err != nil {
 				t.Fatalf("assembled record failed validation: %v", err)
+			}
+			unchanged, _, effect, err := assembled.PlanAttemptObservation(report, domain.RetryAssessment{}, time.Time{})
+			if err != nil || effect != domain.ObservationUnchanged || !reflect.DeepEqual(job, unchanged) {
+				t.Fatalf("repeated outcome = (%+v, %v, %v), want original job and reservation", unchanged, effect, err)
 			}
 		})
 	}
+}
 
+func TestPlanAttemptObservationRejectsMismatchedRetryAssessment(t *testing.T) {
 	fixture := newRecordValidationSnapshot(domain.JobQueued, domain.AttemptStarting)
-	candidate := observationAttempt(fixture.attempts[0], domain.AttemptFailed)
+	current := fixture.attempts[0]
+	at := current.UpdatedAt.Add(time.Minute)
+	report := jobTerminalObservation(current, domain.AttemptFailed, at)
 	for _, mutate := range []func(*domain.RetryAssessment){
 		func(a *domain.RetryAssessment) { a.PolicyVersion = "other-policy" },
 		func(a *domain.RetryAssessment) { a.Reason.Code = "another-failure" },
 	} {
-		assessment := assessmentForObservation(fixture.job, candidate, domain.RetryAllowed)
+		assessment := jobObservationRetry(fixture.job, current, domain.AttemptFailed, *report.Terminal.Reason, domain.RetryAllowed)
 		mutate(&assessment)
-		if _, _, err := fixture.record().PlanAttemptObservation(newAttemptObservation(candidate), assessment, candidate.UpdatedAt); err == nil {
+		if _, _, _, err := fixture.record().PlanAttemptObservation(report, assessment, at); err == nil {
 			t.Fatal("a mismatched retry assessment should be rejected")
 		}
 	}
 }
 
+func TestPlanAttemptObservationTerminatesRunningAttempt(t *testing.T) {
+	for _, test := range []struct {
+		attempt domain.AttemptStatus
+		job     domain.JobStatus
+	}{
+		{domain.AttemptSucceeded, domain.JobSucceeded},
+		{domain.AttemptFailed, domain.JobFailed},
+		{domain.AttemptTimedOut, domain.JobTimedOut},
+		{domain.AttemptCancelled, domain.JobFailed},
+		{domain.AttemptLost, domain.JobFailed},
+	} {
+		t.Run(string(test.attempt), func(t *testing.T) {
+			fixture := newRecordValidationSnapshot(domain.JobRunning, domain.AttemptRunning)
+			fixture.job.RetryPolicy.MaxAttempts = 1
+			current := fixture.attempts[0]
+			at := current.UpdatedAt.Add(time.Minute)
+			report := jobTerminalObservation(current, test.attempt, at)
+			job, attempt, effect, err := fixture.record().PlanAttemptObservation(report, domain.RetryAssessment{}, at)
+			if err != nil || effect != domain.ObservationJobAndAttempt || job.Status != test.job || attempt.Status != test.attempt {
+				t.Fatalf("terminal observation = (%+v, %+v, %v, %v), want %s / %s", job, attempt, effect, err, test.job, test.attempt)
+			}
+			if !reflect.DeepEqual(attempt.Bindings, current.Bindings) {
+				t.Fatal("the terminal result changed confirmed execution evidence")
+			}
+		})
+	}
+}
+
 func TestPlanAttemptObservationCompletesNewCancellation(t *testing.T) {
-	for _, start := range []domain.AttemptStatus{domain.AttemptCreated, domain.AttemptStarting} {
+	for _, start := range []domain.AttemptStatus{domain.AttemptCreated, domain.AttemptStarting, domain.AttemptRunning} {
 		t.Run(string(start), func(t *testing.T) {
 			fixture := newRecordValidationSnapshot(domain.JobCancelling, start)
-			current := fixture.attempts[0]
 			record := fixture.record()
-			candidate := observationAttempt(current, domain.AttemptCancelled)
-			if start == domain.AttemptCreated {
-				cancelRecordAttemptBeforeDispatch(&candidate)
-			} else {
-				candidate.Termination.Reason.Kind = domain.TerminationCancelledBeforeStart
-				candidate.Termination.Evidence.Basis = domain.TerminationBasisAgentStartBlocked
-				candidate.Termination.Evidence.Facts = nil
+			current := fixture.attempts[0]
+			at := current.UpdatedAt.Add(time.Minute)
+			report := domain.AttemptObservation{Target: jobObservationTarget(current)}
+			expected := domain.AttemptCancelled
+			switch start {
+			case domain.AttemptCreated:
+				report.Terminal = &domain.AttemptTerminalReport{Basis: domain.TerminationBasisNeverDispatched, Facts: []domain.TerminationFact{
+					{Kind: domain.TerminationFactNeverDispatched, Source: domain.TerminationSource{Kind: domain.TerminationSourceManager}, ConfirmedAt: at},
+				}}
+			case domain.AttemptStarting:
+				report.Terminal = &domain.AttemptTerminalReport{
+					Basis:  domain.TerminationBasisPermanentRejection,
+					Reason: &domain.TerminationReason{Kind: domain.TerminationRejectedBeforeStart, Code: "rejected"},
+				}
 				for _, kind := range []domain.TerminationFactKind{
 					domain.TerminationFactPermanentRejection, domain.TerminationFactNeverAccepted, domain.TerminationFactNewAdmissionBlocked,
 				} {
-					candidate.Termination.Evidence.Facts = append(candidate.Termination.Evidence.Facts, domain.TerminationFact{
-						Kind: kind, Source: domain.TerminationSource{Kind: domain.TerminationSourceAgent}, ConfirmedAt: candidate.Termination.DecidedAt,
+					report.Terminal.Facts = append(report.Terminal.Facts, domain.TerminationFact{
+						Kind: kind, Source: domain.TerminationSource{Kind: domain.TerminationSourceAgent}, ConfirmedAt: at,
 					})
 				}
-				rejected := observationAttempt(current, domain.AttemptFailed)
-				rejected.Termination.Reason.Kind = domain.TerminationRejectedBeforeStart
-				rejected.Termination.Evidence.Basis = domain.TerminationBasisPermanentRejection
-				rejected.Termination.Evidence.Facts = candidate.Termination.Evidence.Facts
-				if err := rejected.Validate(); err != nil {
-					t.Fatalf("rejection fixture: %v", err)
-				}
-				if _, _, err := record.PlanAttemptObservation(newAttemptObservation(rejected), domain.RetryAssessment{}, rejected.UpdatedAt); err == nil {
-					t.Fatal("new pre-start rejection should not supersede confirmed cancellation intent")
-				}
+			case domain.AttemptRunning:
+				expected = domain.AttemptSucceeded
+				report = jobTerminalObservation(current, expected, at)
 			}
-			job, effect, err := record.PlanAttemptObservation(newAttemptObservation(candidate), domain.RetryAssessment{}, candidate.UpdatedAt)
-			if err != nil || effect != domain.ObservationJobAndAttempt || job.Status != domain.JobCancelled {
-				t.Fatalf("cancellation = (%+v, %v, %v), want cancellation completion", job, effect, err)
+			job, attempt, effect, err := record.PlanAttemptObservation(report, domain.RetryAssessment{}, at)
+			if err != nil || effect != domain.ObservationJobAndAttempt || job.Status != domain.JobCancelled || attempt.Status != expected {
+				t.Fatalf("cancellation = (%+v, %+v, %v, %v), want cancellation of job and %s attempt", job, attempt, effect, err, expected)
 			}
-			if err := domain.NewJobRecord(job, []domain.Attempt{candidate}, record.Events()).Validate(); err != nil {
+			if start == domain.AttemptStarting && !reflect.DeepEqual(attempt.Termination.Evidence.Facts, report.Terminal.Facts) {
+				t.Fatal("canceling the rejected attempt lost the rejection facts")
+			}
+			if err := domain.NewJobRecord(job, []domain.Attempt{attempt}, record.Events()).Validate(); err != nil {
 				t.Fatalf("assembled cancellation: %v", err)
 			}
 		})
 	}
-
-	t.Run("cancellation retains observed success", func(t *testing.T) {
-		fixture := newRecordValidationSnapshot(domain.JobCancelling, domain.AttemptRunning)
-		candidate := observationAttempt(fixture.attempts[0], domain.AttemptSucceeded)
-		next, effect, err := fixture.record().PlanAttemptObservation(newAttemptObservation(candidate), domain.RetryAssessment{}, candidate.UpdatedAt)
-		if err != nil || effect != domain.ObservationJobAndAttempt || next.Status != domain.JobCancelled {
-			t.Fatalf("completion after cancel = (%+v, %v, %v), want a cancelled job and successful attempt", next, effect, err)
-		}
-		if candidate.Status != domain.AttemptSucceeded || candidate.Termination.Result == nil {
-			t.Fatal("the actual attempt result was overwritten")
-		}
-	})
 }
 
-func assessmentForObservation(job domain.Job, attempt domain.Attempt, decision domain.RetryDecision) domain.RetryAssessment {
-	if decision == domain.RetryUnassessed {
-		return domain.RetryAssessment{}
+func TestPlanAttemptObservationRejectsAdmissionInRepeatedPreStartCancellation(t *testing.T) {
+	fixture := newRecordValidationSnapshot(domain.JobCancelling, domain.AttemptStarting)
+	current := fixture.attempts[0]
+	at := current.UpdatedAt.Add(time.Minute)
+	report := domain.AttemptObservation{
+		Target: jobObservationTarget(current),
+		Terminal: &domain.AttemptTerminalReport{
+			Basis: domain.TerminationBasisAgentStartBlocked,
+			Facts: []domain.TerminationFact{
+				{Kind: domain.TerminationFactNeverAccepted, Source: domain.TerminationSource{Kind: domain.TerminationSourceAgent}, ConfirmedAt: at},
+				{Kind: domain.TerminationFactNewAdmissionBlocked, Source: domain.TerminationSource{Kind: domain.TerminationSourceAgent}, ConfirmedAt: at},
+			},
+		},
 	}
+	job, attempt, _, err := fixture.record().PlanAttemptObservation(report, domain.RetryAssessment{}, at)
+	if err != nil {
+		t.Fatalf("initial cancellation: %v", err)
+	}
+	record := domain.NewJobRecord(job, []domain.Attempt{attempt}, fixture.events)
+	if _, _, effect, err := record.PlanAttemptObservation(report, domain.RetryAssessment{}, time.Time{}); err != nil || effect != domain.ObservationUnchanged {
+		t.Fatalf("identical cancellation = (%v, %v), want unchanged", effect, err)
+	}
+	report.Admission = &domain.AdmissionEvidence{Kind: domain.AdmissionAccepted, ObservedAt: at}
+	if _, _, _, err := record.PlanAttemptObservation(report, domain.RetryAssessment{}, time.Time{}); err == nil {
+		t.Fatal("a repeated pre-start cancellation contradicting confirmed non-admission was accepted")
+	}
+	if got, _ := record.CurrentAttempt(); !reflect.DeepEqual(got, attempt) {
+		t.Fatal("contradictory replay changed the confirmed attempt")
+	}
+}
+
+func TestPlanAttemptObservationReplaysPreStartDecisionsFromEarlierSnapshots(t *testing.T) {
+	for _, test := range []struct {
+		basis   domain.TerminationBasis
+		job     domain.JobStatus
+		attempt domain.AttemptStatus
+		reason  domain.TerminationReasonKind
+	}{
+		{domain.TerminationBasisAgentStartBlocked, domain.JobCancelled, domain.AttemptCancelled, domain.TerminationCancelledBeforeStart},
+		{domain.TerminationBasisPermanentRejection, domain.JobFailed, domain.AttemptFailed, domain.TerminationRejectedBeforeStart},
+	} {
+		t.Run(string(test.basis), func(t *testing.T) {
+			fixture := newRecordValidationSnapshot(test.job, test.attempt)
+			current := &fixture.attempts[0]
+			current.Bindings[0].DispatchAuthorizedAt = nil
+			facts := []domain.TerminationFact{
+				{Kind: domain.TerminationFactNeverAccepted, Source: domain.TerminationSource{Kind: domain.TerminationSourceAgent}, ConfirmedAt: current.UpdatedAt},
+				{Kind: domain.TerminationFactNewAdmissionBlocked, Source: domain.TerminationSource{Kind: domain.TerminationSourceAgent}, ConfirmedAt: current.UpdatedAt},
+			}
+			if test.basis == domain.TerminationBasisPermanentRejection {
+				facts = append(facts, domain.TerminationFact{Kind: domain.TerminationFactPermanentRejection, Source: domain.TerminationSource{Kind: domain.TerminationSourceAgent}, ConfirmedAt: current.UpdatedAt})
+			}
+			current.Termination.Evidence.Basis = test.basis
+			current.Termination.Evidence.Facts = facts
+			current.Termination.Reason.Kind = test.reason
+			record := fixture.record()
+			if err := record.Validate(); err != nil {
+				t.Fatalf("invalid earlier snapshot: %v", err)
+			}
+			report := domain.AttemptObservation{
+				Target: jobObservationTarget(*current),
+				Terminal: &domain.AttemptTerminalReport{
+					Basis: test.basis, Reason: current.Termination.Reason, Facts: facts,
+				},
+			}
+			job, attempt, effect, err := record.PlanAttemptObservation(report, domain.RetryAssessment{}, time.Time{})
+			if err != nil || effect != domain.ObservationUnchanged || attempt.ID != "" || !reflect.DeepEqual(job, fixture.job) {
+				t.Fatalf("identical earlier decision = (%+v, %+v, %v, %v), want unchanged", job, attempt, effect, err)
+			}
+		})
+	}
+}
+
+func TestPlanAttemptObservationRejectsConflictingAdmissionInRepeatedRecovery(t *testing.T) {
+	fixture := newRecordValidationSnapshot(domain.JobFailed, domain.AttemptLost)
+	current := &fixture.attempts[0]
+	current.Termination.Evidence.Basis = domain.TerminationBasisLostWithDeliveryEvidence
+	current.Bindings[0].Admission = &domain.AdmissionEvidence{
+		Kind: domain.AdmissionAccepted, ObservedAt: current.UpdatedAt, AcceptedAt: snapshotPointer(current.CreatedAt.Add(time.Second)),
+	}
+	record := fixture.record()
+	report := jobTerminalObservation(*current, domain.AttemptLost, current.UpdatedAt)
+	report.Admission = &domain.AdmissionEvidence{
+		Kind: domain.AdmissionAccepted, ObservedAt: current.UpdatedAt, AcceptedAt: snapshotPointer(current.CreatedAt.Add(2 * time.Second)),
+	}
+	if _, _, _, err := record.PlanAttemptObservation(report, domain.RetryAssessment{}, time.Time{}); err == nil {
+		t.Fatal("repeated recovery with a contradictory acceptance time was accepted")
+	}
+	if got, _ := record.CurrentAttempt(); !reflect.DeepEqual(got, *current) {
+		t.Fatal("contradictory recovery changed the confirmed attempt")
+	}
+}
+
+func TestPlanAttemptObservationRecoveryKeepsKnownExecutionEnd(t *testing.T) {
+	fixture := newRecordValidationSnapshot(domain.JobQueued, domain.AttemptStarting)
+	fixture.job.RetryPolicy.MaxAttempts = 1
+	current := &fixture.attempts[0]
+	at := current.UpdatedAt.Add(time.Minute)
+	endedAt := at.Add(-time.Hour)
+	report := jobTerminalObservation(*current, domain.AttemptLost, at)
+	report.Recovery.AgentEndedAt = &endedAt
+	if _, _, _, err := fixture.record().PlanAttemptObservation(report, domain.RetryAssessment{}, at); err == nil {
+		t.Fatal("known execution end must not be used for uncertain dispatch")
+	}
+	current.Bindings[0].Transmission = &domain.TransmissionEvidence{Kind: domain.TransmissionDelivered, ObservedAt: current.UpdatedAt}
+	job, attempt, effect, err := fixture.record().PlanAttemptObservation(report, domain.RetryAssessment{}, at)
+	if err != nil || effect != domain.ObservationJobAndAttempt || attempt.Termination.AgentEndedAt == nil ||
+		!attempt.Termination.AgentEndedAt.Equal(endedAt) || attempt.Termination.Evidence.Basis != domain.TerminationBasisLostWithDeliveryEvidence {
+		t.Fatalf("recovery = (%+v, %v, %v), want loss with delivery evidence and known end time", attempt, effect, err)
+	}
+	*report.Recovery.AgentEndedAt = endedAt.Add(time.Minute)
+	if attempt.Termination.AgentEndedAt.Equal(*report.Recovery.AgentEndedAt) {
+		t.Fatal("termination shares the report's actual end time")
+	}
+	assembled := domain.NewJobRecord(job, []domain.Attempt{attempt}, fixture.events)
+	if _, _, _, err := assembled.PlanAttemptObservation(report, domain.RetryAssessment{}, time.Time{}); err == nil {
+		t.Fatal("recovery with a contradictory execution end was accepted")
+	}
+	report.Recovery.AgentEndedAt = nil
+	if _, _, effect, err := assembled.PlanAttemptObservation(report, domain.RetryAssessment{}, time.Time{}); err != nil || effect != domain.ObservationUnchanged {
+		t.Fatalf("repeat without actual end time = (%v, %v), want unchanged", effect, err)
+	}
+}
+
+func jobObservationTarget(attempt domain.Attempt) domain.AttemptBindingRef {
+	ref := domain.AttemptBindingRef{
+		AttemptRef: domain.AttemptRef{JobID: attempt.JobID, AttemptID: attempt.ID, Generation: attempt.Generation},
+	}
+	if binding, exists := attempt.CurrentBinding(); exists {
+		ref.BindingRevision = binding.Revision
+		ref.AgentInstanceID = binding.AgentInstanceID
+	}
+	return ref
+}
+
+func jobTerminalObservation(attempt domain.Attempt, status domain.AttemptStatus, at time.Time) domain.AttemptObservation {
+	term := newRecordValidationAttempt(attempt.JobID, attempt.ID, attempt.Generation, status, attempt.CreatedAt, at).Termination
+	report := domain.AttemptObservation{Target: jobObservationTarget(attempt)}
+	if status == domain.AttemptLost {
+		report.Recovery = &domain.AttemptRecoveryEvidence{Facts: term.Evidence.Facts, TerminalUnavailable: true}
+	} else {
+		report.Terminal = &domain.AttemptTerminalReport{
+			Basis: term.Evidence.Basis, Facts: term.Evidence.Facts, Reason: term.Reason, Result: term.Result,
+		}
+	}
+	return report
+}
+
+func jobObservationRetry(job domain.Job, attempt domain.Attempt, status domain.AttemptStatus, reason domain.TerminationReason, decision domain.RetryDecision) domain.RetryAssessment {
 	return domain.RetryAssessment{
 		Decision: decision, PolicyVersion: job.RetryPolicy.Version, JobID: job.ID,
-		AttemptID: attempt.ID, Generation: attempt.Generation, Status: attempt.Status, Reason: *attempt.Termination.Reason,
+		AttemptID: attempt.ID, Generation: attempt.Generation, Status: status, Reason: reason,
 	}
-}
-
-func newAttemptObservation(a domain.Attempt) domain.AttemptObservation {
-	obs := domain.AttemptObservation{JobID: a.JobID, AttemptID: a.ID, Generation: a.Generation, Proposed: a}
-	if binding, exists := a.CurrentBinding(); exists {
-		obs.BindingRevision, obs.AgentInstanceID = binding.Revision, binding.AgentInstanceID
-	}
-	return obs
-}
-
-func observationAttempt(previous domain.Attempt, status domain.AttemptStatus) domain.Attempt {
-	at := previous.UpdatedAt.Add(time.Minute)
-	a := newRecordValidationAttempt(previous.JobID, previous.ID, previous.Generation, status, previous.CreatedAt, at)
-	if len(previous.Bindings) != 0 {
-		a.Bindings = make([]domain.AttemptBinding, len(previous.Bindings))
-		copy(a.Bindings, previous.Bindings)
-		current := &a.Bindings[len(a.Bindings)-1]
-		if status == domain.AttemptRunning && current.Admission == nil {
-			current.Admission = &domain.AdmissionEvidence{Kind: domain.AdmissionAccepted, ObservedAt: at}
-		}
-		if a.Termination != nil {
-			a.Termination.Evidence.BindingRevision = current.Revision
-		}
-	}
-	return a
 }

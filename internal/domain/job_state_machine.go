@@ -154,14 +154,20 @@ func (r JobRecord) CheckStartEligibility(expectedID AttemptID, expectedGeneratio
 	if err := r.Validate(); err != nil {
 		return err
 	}
+	_, err := r.startEligibleAttempt(expectedID, expectedGeneration)
+	return err
+}
+
+// startEligibleAttempt expects a validated snapshot and returns a read-only view.
+func (r JobRecord) startEligibleAttempt(expectedID AttemptID, expectedGeneration Generation) (*Attempt, error) {
 	if r.job.Status != JobQueued {
-		return invalid("INV-17", "Job.Status", "start requires a queued job without cancellation intent")
+		return nil, invalid("INV-17", "Job.Status", "start requires a queued job without cancellation intent")
 	}
 	current := r.findJobAttempt(r.job.CurrentAttemptID)
 	if current.ID != expectedID || current.Generation != expectedGeneration {
-		return invalid("INV-17", "CurrentAttempt", "must match the expected attempt and generation")
+		return nil, invalid("INV-17", "CurrentAttempt", "must match the expected attempt and generation")
 	}
-	return nil
+	return current, nil
 }
 
 func (r JobRecord) findJobAttempt(id AttemptID) *Attempt {
