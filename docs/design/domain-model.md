@@ -100,6 +100,6 @@ Manager는 Attempt의 실행 의도와 대상 `AgentInstanceID`를 영속적으�
 ## 미결정 사항과 ADR 검토
 
 - **운영 증거와 기록 보존.** ADR 0006이 요구하는 퇴역·기록 복구 불가 증거를 실제 배포 환경에서 제공하는 방법과 접수·종결·차단 기록을 인스턴스 생존 기간 동안 보존하기 위한 Agent의 용량·교체 절차를 후속 설계에서 정한다.
-- **후속 구현 설계.** 바인딩과 전송 가능 기록의 영속 형식, 모듈별 실행 입력 검증과 동일성 판정, Event 조회 형식, 저장소 스키마와 원자적 변경 구현은 별도 단계에서 정한다. 출발점은 [Job 상태 머신](job-state-machine.md), [Attempt 상태 머신](attempt-state-machine.md), [Manager–Agent 통신 계약](communication-contract.md)이다.
+- **후속 구현 설계.** 바인딩과 전송 가능 기록의 영속 형식, 저장소 스키마와 원자적 변경은 채택된 저장 계약에 따라 구현하고 검증한다. 모듈별 실행 입력 검증과 동일성 판정, Event 조회 형식은 별도 단계에서 정한다. [State Store 설계](state-store.md) · [Job 상태 머신](job-state-machine.md) · [Attempt 상태 머신](attempt-state-machine.md) · [Manager–Agent 통신 계약](communication-contract.md)
 
 후속 검증에는 시작 응답 유실 후 Manager 재시작, 전송 가능 기록 저장 직후 호출 전 종료, 대상 재선정과 기존 발송 승인 경합, 취소 뒤 늦게 도착하는 시작 요청, 퇴역 근거의 유무, 이전 Generation의 결과를 포함한다.
