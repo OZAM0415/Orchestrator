@@ -53,7 +53,7 @@
 
 ### Go 구현과 변경 후보
 
-`NewInitialJobRecord`는 호출자가 전달한 Job·Attempt·Event ID와 Manager 시각, 실행 설정과 재시도 정책으로 `QUEUED` Job, Generation 1의 `CREATED` Attempt 및 `JOB_ACCEPTED`·`ATTEMPT_CREATED` Event를 구성하고 검증한다. 이후 명령은 검증된 `JobRecord`를 읽고 다음 후보를 계산한다.
+`NewInitialJobRecord`는 호출자가 전달한 Job·Attempt·Event ID와 Manager 시각, 실행 설정과 재시도 정책으로 `QUEUED` Job, Generation 1의 `CREATED` Attempt 및 `JOB_ACCEPTED`·`ATTEMPT_CREATED` Event를 구성하고 검증한다. 이후 `Plan*`은 전달받은 `JobRecord`를 검증하고 개별 변경 후보를 계산한다. 전체 후보가 필요한 호출부는 `WithAttemptObservation`, `WithCancelRequest`, `WithCancelCompletion`, `WithRetry`를 사용한다. 이 메서드들은 각 Plan의 결과와 관련 Event를 하나의 검증된 `JobRecord` 후보로 조립한다. [Go 통합 변경 후보](domain-invariants.md#go-통합-변경-후보)
 
 | API | 반환 계약과 검증 범위 |
 | --- | --- |
@@ -63,13 +63,13 @@
 | `PlanRetry` | 예약 도달, 현재 ID·세대, 잔여 횟수, 결과의 재시도 자격을 검사하고 새 `CREATED` Attempt와 현재 참조를 교체할 `QUEUED` Job을 반환한다. 증가 전 잔여 횟수를 검사하고 같은 Job에 이미 있는 ID를 거절한다. |
 | `CheckStartEligibility` | 현재 Attempt의 ID·세대와 취소 의도가 없는 `QUEUED` Job을 확인한다. Attempt 명령은 이 Job 검사를 공유하며 바인딩과 발송 전제를 추가로 확인한다. |
 
-`AttemptObservation`에는 원래 보고의 참조와 검증된 사실을 전달한다. 이전 입력의 `Proposed`와 전체 `Comparison`을 대체하며, 현재 확정 스냅샷에서 Attempt 변경과 효과를 계산한다. 발송 승인이 필요한 보고는 동일 바인딩의 기존 승인과 대조한다. 원격 증거의 진위와 모듈 결과의 의미상 비교는 해당 계약을 아는 호출 경계에서 수행한다. [Attempt 관찰 증거 갱신](attempt-state-machine.md#관찰-증거-갱신)
+`AttemptObservation`에는 원래 보고의 참조와 검증된 사실을 전달한다. 이전 입력의 `Proposed`와 전체 `Comparison`을 대체하며, 전달받은 스냅샷에서 Attempt 변경과 효과를 계산한다. 발송 승인이 필요한 보고는 동일 바인딩의 기존 승인과 대조한다. 원격 증거의 진위와 모듈 결과의 의미상 비교는 해당 계약을 아는 호출 경계에서 수행한다. [Attempt 관찰 증거 갱신](attempt-state-machine.md#관찰-증거-갱신)
 
 `ObservationUnchanged`는 기존 Job 사본과 빈 Attempt 후보를 반환한다. 실제 이력에 있는 이전 보고, 동일 종결 보고, 종결 뒤 도착한 진행 보고에는 이 효과를 적용한다. `ObservationAttemptOnly`는 Job의 `UpdatedAt`을 보존하고 Attempt 후보를 반환한다. `ObservationJobAndAttempt`는 두 후보를 같은 변경에 반영해야 한다. 알려진 참조와 모순되거나 확정 종결과 상충하는 보고는 오류를 반환한다.
 
 실패별 재시도 분류가 필요한 명령은 `RetryAssessment`를 받는다. 판단은 저장된 정책 버전과 동일한 Job·Attempt·세대·종결 결과에 귀속되어야 한다. 신규 예약의 기준은 해당 Attempt의 종결 판정 시각이며, 저장된 `Delay`를 적용한다. 확정된 `LOST`에는 ADR 0006의 잔여 횟수 규칙을 적용한다.
 
-후보 생성에서 오류가 반환되면 두 후보를 폐기한다. 초기 생성의 두 Event는 `NewInitialJobRecord`가 조립한다. 그 외 변경은 후속 Domain Integration에서 Job·Attempt·관련 Event를 조립하고 `JobRecord.Validate()`로 확인한다. Scheduler와 State Store는 실제 예약 도달의 실행 처리와 최신 상태의 원자적 확정을 담당한다. [도메인 불변 조건과 통합 경계](domain-invariants.md#job-상태-전이-후보의-검증-범위)
+`WithAttemptObservation`은 기존 효과와 함께 전체 후보를 반환한다. `ObservationUnchanged`이며 오류가 없으면 기존 내용의 분리된 사본을 반환한다. 오류가 발생하면 후보를 폐기한다. Scheduler와 State Store는 실제 예약 도달의 실행 처리와 최신 상태의 원자적 확정을 담당한다. [Event 생성 계약](domain-invariants.md#event-생성-계약)
 
 ## Trigger, Guard 및 원자적 변경
 
@@ -179,4 +179,4 @@ Job의 최종 실패 유형은 **마지막으로 확정된 Attempt**를 기준�
 - **Attempt State Machine**에서 미실행 Attempt의 구체적 종결 상태와 시간 정보, 접수·실행·종료의 세부 상태 및 전이를 정한다.
 - **운영 및 Agent 설계**에서 [통신 계약](communication-contract.md)의 퇴역·기록 복구 불가 증거를 제공하는 절차와 Tombstone 및 실행 기록의 용량·보존 구현을 정한다.
 - **재시도 상세 정책**에서 실패 유형을 분류하고 어떤 유형에 업무상 재시도를 허용할지 정한다.
-- **State Store 설계**에서 원자적 갱신의 구현, 커밋 결과가 불확실한 경우의 복구 계약, 저장소 스키마를 정한다. Event와 HTTP 요청·응답의 구체 형식은 각각의 후속 명세에서 정한다.
+- **State Store 및 API 설계**에서 원자적 갱신의 구현, 커밋 결과가 불확실한 경우의 복구 계약, 저장소 스키마, Event 조회와 HTTP 요청·응답 형식을 정한다.

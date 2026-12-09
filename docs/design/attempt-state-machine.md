@@ -93,7 +93,7 @@ Manager는 발송 승인 시 최신 상태에서 현재 Attempt ID·Generation, 
 
 ## Go 구현과 변경 후보
 
-생성은 기존 `NewInitialJobRecord`와 `PlanRetry`를 사용한다. 그 이후의 Attempt 명령은 검증된 `JobRecord`를 기준으로 후보를 만든다. `AttemptRef`는 Job·Attempt ID와 Generation을, `AttemptBindingRef`는 여기에 바인딩 리비전과 Agent 인스턴스를 더한다.
+첫 Attempt 생성은 `NewInitialJobRecord`를 사용하고, 업무상 재시도의 전체 후보는 `WithRetry`가 구성한다. 그 이후의 Attempt 명령은 전달받은 `JobRecord`를 검증해 후보를 만든다. 전체 변경 후보가 필요한 호출부는 `WithAttemptIntent`, `WithAttemptReselection`, `WithAttemptDispatchAuthorization`, `WithAttemptObservation`을 사용한다. 이 메서드들은 대응하는 `Plan*`의 결과에 관련 Event를 추가해 전체 후보를 검증한다. `AttemptRef`는 Job·Attempt ID와 Generation을, `AttemptBindingRef`는 여기에 바인딩 리비전과 Agent 인스턴스를 더한다. [Go 통합 변경 후보](domain-invariants.md#go-통합-변경-후보)
 
 | API | 검사와 반환 |
 | --- | --- |
@@ -134,7 +134,7 @@ Manager는 발송 승인 시 최신 상태에서 현재 Attempt ID·Generation, 
 
 종결 재보고의 결과 또는 사유 상세가 정확히 같으면 값의 비교에 외부 판단이 필요하지 않다. 표현이 다를 때는 호출 경계에서 의미를 비교해 선택 입력인 `AttemptTerminalReport.Equivalence`에 `TerminalValueEquivalence`를 전달한다. 도메인은 판단의 `Target`, 종결 `Status`, `ReasonKind`와 `ReasonCode`, 비교에 사용한 `Confirmed`와 `Reported` 값이 모두 일치하는지 확인한다. 성공에서는 사유 종류와 코드가 빈 값이다. 값 부재와 빈 Payload는 구분한다. 상태·사유 종류와 코드·확정된 실제 시각 및 함께 들어온 근거의 모순도 검사한다. 이전 모델에서 유효하게 확정한 실행 전 종결의 동일 재보고는 기존 기록과 대조해 무변경으로 처리한다. 새 원격 종결에는 기존 전송 승인이 필요하다.
 
-후보의 중첩 값은 확정 스냅샷에서 분리한다. 무변경이나 오류에서는 저장 내용과 갱신 시각을 유지한다. Event 생성과 Job·Attempt·Event의 원자적 저장, 커밋 불확실성 대조 및 실제 발송은 후속 통합 단계에서 처리한다. [Job의 후보 반환 계약](job-state-machine.md#go-구현과-변경-후보) · [검증 범위](domain-invariants.md#attempt-상태-전이-후보의-검증-범위)
+후보의 중첩 값은 입력 스냅샷에서 분리한다. 무변경이나 오류에서는 입력의 내용과 갱신 시각을 보존한다. 통합 메서드는 Job·Attempt·Event를 전체 후보로 조립한다. 원자적 저장, 커밋 불확실성 대조 및 실제 발송은 후속 실행 경계가 담당한다. [Job의 후보 반환 계약](job-state-machine.md#go-구현과-변경-후보) · [Event 생성 계약](domain-invariants.md#event-생성-계약)
 
 ## Job과 Attempt의 유효한 상태 조합
 
