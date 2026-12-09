@@ -247,11 +247,26 @@ func TestAttemptValidateTerminalEvidenceConflicts(t *testing.T) {
 		{"unknown source", "Source.Kind", domain.TerminationBasisTerminalObservation, func(a *domain.Attempt) {
 			a.Termination.Evidence.Facts[0].Source.Kind = "unknown"
 		}},
-		{"old binding of same agent", "BindingRevision", domain.TerminationBasisTerminalObservation, func(a *domain.Attempt) {
+		{"old binding of same agent", "Termination.Evidence.BindingRevision", domain.TerminationBasisTerminalObservation, func(a *domain.Attempt) {
 			current := &a.Bindings[0]
 			a.Bindings = append([]domain.AttemptBinding{{Revision: 1, AgentInstanceID: current.AgentInstanceID,
 				IntentRecordedAt: current.IntentRecordedAt}}, *current)
 			a.Bindings[1].Revision = 3
+		}},
+		{"remote terminal observation without a binding", "Termination.Evidence.BindingRevision", domain.TerminationBasisTerminalObservation, func(a *domain.Attempt) {
+			a.Bindings = nil
+		}},
+		{"bound terminal observation without a revision", "Termination.Evidence.BindingRevision", domain.TerminationBasisTerminalObservation, func(a *domain.Attempt) {
+			a.Termination.Evidence.BindingRevision = 0
+		}},
+		{"bound terminal observation without authorization", "Termination.Evidence", domain.TerminationBasisTerminalObservation, func(a *domain.Attempt) {
+			a.Bindings[0].DispatchAuthorizedAt = nil
+		}},
+		{"unbound local cancellation with a binding revision", "Termination.Evidence.BindingRevision", domain.TerminationBasisNeverDispatched, func(a *domain.Attempt) {
+			a.Termination.Evidence.BindingRevision = 1
+		}},
+		{"unbound non-dispatch fact from an agent", "Source.ID", domain.TerminationBasisNeverDispatched, func(a *domain.Attempt) {
+			a.Termination.Evidence.Facts[0].Source.Kind = domain.TerminationSourceAgent
 		}},
 		{"authorization conflicts with never dispatched", "Termination.Evidence.Facts", domain.TerminationBasisNeverDispatched, func(a *domain.Attempt) {
 			a.Bindings = validationAttempt(domain.TerminationBasisTerminalObservation).Bindings
@@ -259,6 +274,9 @@ func TestAttemptValidateTerminalEvidenceConflicts(t *testing.T) {
 		}},
 		{"admission conflicts with never accepted", "Termination.Evidence.Facts", domain.TerminationBasisAgentStartBlocked, func(a *domain.Attempt) {
 			a.Bindings[0].Admission = &domain.AdmissionEvidence{Kind: domain.AdmissionAccepted, ObservedAt: a.UpdatedAt}
+		}},
+		{"only manager reports agent start blocking", "Termination.Evidence.Facts", domain.TerminationBasisAgentStartBlocked, func(a *domain.Attempt) {
+			a.Termination.Evidence.Facts[1].Source = domain.TerminationSource{Kind: domain.TerminationSourceManager}
 		}},
 		{"end time conflicts with pre-start rejection", "Termination.Evidence.Facts", domain.TerminationBasisPermanentRejection, func(a *domain.Attempt) {
 			a.Termination.AgentEndedAt = &a.UpdatedAt
@@ -268,6 +286,9 @@ func TestAttemptValidateTerminalEvidenceConflicts(t *testing.T) {
 		}},
 		{"uncertain loss has confirmed transmission", "Termination.Evidence", domain.TerminationBasisLostWithUncertainDispatch, func(a *domain.Attempt) {
 			a.Bindings[0].Transmission = &domain.TransmissionEvidence{Kind: domain.TransmissionAttempted, ObservedAt: a.UpdatedAt}
+		}},
+		{"uncertain loss has confirmed admission", "Termination.Evidence", domain.TerminationBasisLostWithUncertainDispatch, func(a *domain.Attempt) {
+			a.Bindings[0].Admission = &domain.AdmissionEvidence{Kind: domain.AdmissionAccepted, ObservedAt: a.UpdatedAt}
 		}},
 		{"uncertain loss lacks authorization", "Termination.Evidence", domain.TerminationBasisLostWithUncertainDispatch, func(a *domain.Attempt) {
 			a.Bindings[0].DispatchAuthorizedAt = nil
@@ -298,7 +319,7 @@ func TestAttemptValidateTerminalEvidenceConflicts(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			attempt := validationAttempt(tt.basis)
 			tt.change(&attempt)
-			checkAttemptValidationError(t, attempt, "INV-12", tt.path)
+			checkModelValidation(t, attempt.Validate(), "INV-12", tt.path)
 		})
 	}
 }

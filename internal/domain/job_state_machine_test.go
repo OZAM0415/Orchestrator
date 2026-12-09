@@ -3,6 +3,7 @@ package domain
 import (
 	"math"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 )
@@ -272,24 +273,37 @@ func TestPlanRetryRejectsInvalidGuardsWithoutMutation(t *testing.T) {
 	base := jobCommandFixture(t, JobRetryWait, AttemptFailed)
 	current, _ := base.CurrentAttempt()
 	saved := base.Job()
+	savedEvents := base.Events()
+	if int64(current.Generation) >= saved.RetryPolicy.MaxAttempts {
+		t.Fatal("test requires a failed attempt with a remaining retry budget")
+	}
+	if job, attempt, err := base.PlanRetry(current.ID, current.Generation, "attempt-2", retryCommandAssessment(base), saved.RetrySchedule.NotBefore); err != nil ||
+		job.Status != JobQueued || attempt.Status != AttemptCreated || attempt.Generation != current.Generation+1 {
+		t.Fatalf("valid assessment did not create a new attempt: job=%+v, attempt=%+v, error=%v", job, attempt, err)
+	}
 	for _, tt := range []struct {
 		name               string
+		invariant, path    string
 		expectedID         AttemptID
 		expectedGeneration Generation
 		newID              AttemptID
 		modify             func(*RetryAssessment)
 		zeroTime           bool
 	}{
-		{name: "wrong expected ID", expectedID: "unknown"},
-		{name: "wrong expected generation", expectedGeneration: current.Generation + 1},
-		{name: "duplicate new ID", newID: current.ID},
-		{name: "missing time", zeroTime: true},
-		{name: "policy denied", modify: func(a *RetryAssessment) { a.Decision = RetryDenied }},
-		{name: "unassessed", modify: func(a *RetryAssessment) { a.Decision = RetryUnassessed }},
-		{name: "policy version differs", modify: func(a *RetryAssessment) { a.PolicyVersion = "other" }},
-		{name: "policy assessment belongs to another attempt", modify: func(a *RetryAssessment) { a.AttemptID = "other" }},
-		{name: "policy assessment belongs to another outcome", modify: func(a *RetryAssessment) { a.Reason.Code = "other" }},
-		{name: "policy assessment belongs to other details", modify: func(a *RetryAssessment) {
+		{name: "wrong expected ID", invariant: "INV-03", path: "CurrentAttempt", expectedID: "unknown"},
+		{name: "wrong expected generation", invariant: "INV-03", path: "CurrentAttempt", expectedGeneration: current.Generation + 1},
+		{name: "duplicate new ID", invariant: "INV-01", path: "NewAttemptID", newID: current.ID},
+		{name: "missing time", invariant: "INV-13", path: "At", zeroTime: true},
+		{name: "policy denied", invariant: "INV-07", path: "RetryAssessment.Decision", modify: func(a *RetryAssessment) { a.Decision = RetryDenied }},
+		{name: "unassessed", invariant: "INV-07", path: "RetryAssessment.Decision", modify: func(a *RetryAssessment) { a.Decision = RetryUnassessed }},
+		{name: "policy version differs", invariant: "INV-05", path: "RetryAssessment.PolicyVersion", modify: func(a *RetryAssessment) { a.PolicyVersion = "other" }},
+		{name: "assessment belongs to another job", invariant: "INV-07", path: "RetryAssessment", modify: func(a *RetryAssessment) { a.JobID = "other" }},
+		{name: "assessment belongs to another attempt", invariant: "INV-07", path: "RetryAssessment", modify: func(a *RetryAssessment) { a.AttemptID = "other" }},
+		{name: "assessment belongs to another generation", invariant: "INV-07", path: "RetryAssessment", modify: func(a *RetryAssessment) { a.Generation++ }},
+		{name: "assessment belongs to another status", invariant: "INV-07", path: "RetryAssessment", modify: func(a *RetryAssessment) { a.Status = AttemptTimedOut }},
+		{name: "assessment has a different reason kind", invariant: "INV-07", path: "RetryAssessment", modify: func(a *RetryAssessment) { a.Reason.Kind = TerminationExecutionTimedOut }},
+		{name: "assessment has a different reason code", invariant: "INV-07", path: "RetryAssessment", modify: func(a *RetryAssessment) { a.Reason.Code = "other" }},
+		{name: "assessment has different reason details", invariant: "INV-07", path: "RetryAssessment", modify: func(a *RetryAssessment) {
 			different := Payload("other")
 			a.Reason.Details = &different
 		}},
@@ -312,11 +326,14 @@ func TestPlanRetryRejectsInvalidGuardsWithoutMutation(t *testing.T) {
 			if tt.modify != nil {
 				tt.modify(&assessment)
 			}
-			if _, _, err := base.PlanRetry(id, generation, newID, assessment, at); err == nil {
-				t.Fatal("invalid retry inputs produced a candidate")
+			job, attempt, err := base.PlanRetry(id, generation, newID, assessment, at)
+			if err == nil || !strings.Contains(err.Error(), tt.invariant+" "+tt.path+": ") {
+				t.Fatalf("PlanRetry() error = %v, want %s for %s", err, tt.invariant, tt.path)
 			}
-			got, _ := base.CurrentAttempt()
-			if !reflect.DeepEqual(base.Job(), saved) || !reflect.DeepEqual(got, current) {
+			if !reflect.DeepEqual(job, Job{}) || !reflect.DeepEqual(attempt, Attempt{}) {
+				t.Fatalf("invalid retry inputs produced candidates: job=%+v, attempt=%+v", job, attempt)
+			}
+			if !reflect.DeepEqual(base.Job(), saved) || !reflect.DeepEqual(base.Attempts(), []Attempt{current}) || !reflect.DeepEqual(base.Events(), savedEvents) {
 				t.Fatal("failed retry planning mutated the original record")
 			}
 		})

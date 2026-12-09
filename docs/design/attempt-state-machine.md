@@ -187,13 +187,15 @@ Manager가 재시작하면 저장된 Attempt, 대상 바인딩, 전송 가능 �
 | 시각 | 의미 |
 | --- | --- |
 | Attempt 생성 시각 | Manager가 첫 시도 또는 업무상 재시도로 Attempt를 생성한 시점 |
-| 실행 의도 저장 시각 | 승인과 대상이 영속화된 시점. 실제 요청 전송 시각과 구분 |
-| 전송 가능 기록 확정 시각 | 현재 바인딩에 대한 발송 승인이 영속화된 시점. 실제 요청 전송 시각과 구분 |
+| 실행 의도 `IntentRecordedAt` | Manager가 실행 의도와 대상 바인딩을 계산한 명령 시각 |
+| 전송 승인 `DispatchAuthorizedAt` | Manager가 현재 바인딩의 전송 가능 기록을 계산한 명령 시각 |
 | Agent 접수 시각 | Agent가 슬롯을 확보하고 실행을 접수한 시점. 실행 제한 시간의 시작점 |
 | Manager 관찰 시각 | Manager가 접수·실행·종료의 증거를 확인한 시점 |
 | 실제 실행 종료 시각 | Agent가 실행의 실제 종료를 확인한 시점. 신뢰할 수 있는 근거가 있을 때 기록 |
-| 종결 판정 시각 | Manager가 Attempt의 종결을 판정한 시점 |
+| Attempt 종결 `DecidedAt` | Manager가 Attempt의 종결 판정 후보를 계산한 명령 시각 |
 | 영속 저장 시각 | Manager가 Attempt나 Event의 변경을 영속 기록에 반영한 시점 |
+
+명령 시각과 같은 명령의 Event에 기록되는 `RecordedAt`은 변경 후보를 계산할 때 결정된다. 실제 발송 전에는 전송 가능 기록의 영속화를 확인한다. 실제 요청 전송 시각은 근거가 있을 때 별도로 기록한다. [Event 생성 계약](domain-invariants.md#event-생성-계약) · [ADR 0006](../adr/0006-attempt-dispatch-and-recovery.md)
 
 미실행 또는 `LOST`에 확인되지 않은 실행 시각을 만들지 않는다. 유실 전에 확인한 시각은 보존한다. Manager 관찰·판정·저장 시각을 Agent 접수 또는 실제 실행 종료 시각으로 대체하지 않는다. 서로 다른 프로세스의 시각을 비교해 Attempt 실행 제한 시간을 판정하지 않는다. [도메인 모델의 시간 구분](domain-model.md#제안--시간의-의미)
 

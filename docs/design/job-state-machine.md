@@ -67,7 +67,7 @@
 
 `ObservationUnchanged`는 기존 Job 사본과 빈 Attempt 후보를 반환한다. 실제 이력에 있는 이전 보고, 동일 종결 보고, 종결 뒤 도착한 진행 보고에는 이 효과를 적용한다. `ObservationAttemptOnly`는 Job의 `UpdatedAt`을 보존하고 Attempt 후보를 반환한다. `ObservationJobAndAttempt`는 두 후보를 같은 변경에 반영해야 한다. 알려진 참조와 모순되거나 확정 종결과 상충하는 보고는 오류를 반환한다.
 
-실패별 재시도 분류가 필요한 명령은 `RetryAssessment`를 받는다. 판단은 저장된 정책 버전과 동일한 Job·Attempt·세대·종결 결과에 귀속되어야 한다. 신규 예약의 기준은 해당 Attempt의 종결 판정 시각이며, 저장된 `Delay`를 적용한다. 확정된 `LOST`에는 ADR 0006의 잔여 횟수 규칙을 적용한다.
+실패별 재시도 분류가 필요한 명령은 `RetryAssessment`를 받는다. 판단은 저장된 정책 버전과 동일한 Job·Attempt·세대·종결 결과에 귀속되어야 한다. 신규 예약 후보는 Attempt 종결의 `DecidedAt`에 저장된 `Delay`를 적용해 계산한다. 확정된 `LOST`에는 ADR 0006의 잔여 횟수 규칙을 적용한다. [도메인 모델의 시간 구분](domain-model.md#제안--시간의-의미)
 
 `WithAttemptObservation`은 기존 효과와 함께 전체 후보를 반환한다. `ObservationUnchanged`이며 오류가 없으면 기존 내용의 분리된 사본을 반환한다. 오류가 발생하면 후보를 폐기한다. Scheduler와 State Store는 실제 예약 도달의 실행 처리와 최신 상태의 원자적 확정을 담당한다. [Event 생성 계약](domain-invariants.md#event-생성-계약)
 
@@ -106,7 +106,7 @@ Event는 실행 의도 최초 저장이나 종료 확정처럼 새로 성립한 
 | `LOST` | 남은 시도가 있으면 `RETRY_WAIT`, 소진했으면 `FAILED` |
 | Agent 자체 중단(`CANCELLED`) | 재시도 허용 시 `RETRY_WAIT`, 재시도 불가 시 `FAILED` |
 
-재시도하려면 **남은 시도 횟수와 실패 유형에 대한 정책을 모두 충족**해야 한다. 확정된 `LOST`는 ADR 0006에 따라 재시도 가능한 유형으로 다룬다. 재시도가 허용되면 Manager가 현재 Attempt의 종결을 확정하는 시각에 Job의 재시도 간격을 더하고, 그 예정 시각을 같은 변경에서 저장한다. 예정 시각에 도달한 뒤 실제로 새 Attempt를 저장할 때만 새 ID와 Generation을 부여한다. 세부 실패 유형 분류는 후속 설계에서 정한다. [ADR 0006](../adr/0006-attempt-dispatch-and-recovery.md)
+재시도하려면 **남은 시도 횟수와 실패 유형에 대한 정책을 모두 충족**해야 한다. 확정된 `LOST`는 ADR 0006에 따라 재시도 가능한 유형으로 다룬다. 재시도가 허용되면 Manager는 현재 Attempt의 종결 판정 후보와 같은 변경에 예정 시각을 포함한다. 예정 시각에 도달한 뒤 실제로 새 Attempt를 저장할 때만 새 ID와 Generation이 확정된다. 세부 실패 유형 분류는 후속 설계에서 정한다. [ADR 0006](../adr/0006-attempt-dispatch-and-recovery.md)
 
 Job의 최종 실패 유형은 **마지막으로 확정된 Attempt**를 기준으로 한다. 예를 들어 첫 Attempt가 시간 초과되고 마지막 Attempt가 실패하면 Job은 `FAILED`다. Job `TIMED_OUT`은 마지막 Attempt의 실행 제한 시간 초과로 종결됐음을 의미한다. 초기 큐 대기와 재시도 대기는 이 제한 시간에 포함되지 않는다. [ADR 0002](../adr/0002-attempt-timeout.md)
 
@@ -176,7 +176,6 @@ Job의 최종 실패 유형은 **마지막으로 확정된 Attempt**를 기준�
 
 ## 미결정 사항 및 후속 설계 범위
 
-- **Attempt State Machine**에서 미실행 Attempt의 구체적 종결 상태와 시간 정보, 접수·실행·종료의 세부 상태 및 전이를 정한다.
 - **운영 및 Agent 설계**에서 [통신 계약](communication-contract.md)의 퇴역·기록 복구 불가 증거를 제공하는 절차와 Tombstone 및 실행 기록의 용량·보존 구현을 정한다.
 - **재시도 상세 정책**에서 실패 유형을 분류하고 어떤 유형에 업무상 재시도를 허용할지 정한다.
 - **State Store 및 API 설계**에서 원자적 갱신의 구현, 커밋 결과가 불확실한 경우의 복구 계약, 저장소 스키마, Event 조회와 HTTP 요청·응답 형식을 정한다.
