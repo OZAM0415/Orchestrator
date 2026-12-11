@@ -9,6 +9,10 @@ import (
 
 const fileLockingSupported = false
 
+func isOutOfSpace(error) bool {
+	return false
+}
+
 func openStoreFile(string, int, os.FileMode) (*os.File, error) {
 	return nil, errors.ErrUnsupported
 }

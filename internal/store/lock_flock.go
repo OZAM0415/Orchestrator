@@ -10,6 +10,11 @@ import (
 
 const fileLockingSupported = true
 
+func isOutOfSpace(err error) bool {
+	cause, ok := err.(syscall.Errno)
+	return ok && cause == syscall.ENOSPC
+}
+
 func openStoreFile(path string, flags int, mode os.FileMode) (*os.File, error) {
 	// Nonblocking open prevents a FIFO from stalling validation if the entry changes.
 	return os.OpenFile(path, flags|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, mode)

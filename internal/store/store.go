@@ -15,9 +15,14 @@ import (
 // Store holds exclusive ownership of a verified, inactive snapshot.
 // A Store must not be copied after first use.
 type Store struct {
-	mu       sync.Mutex
-	lock     *os.File
-	snapshot *snapshot
+	mu   sync.Mutex
+	lock *os.File
+	path string
+	ops  fileOps
+
+	snapshotImage
+	blocked error
+	pending *pendingWrite
 }
 
 // Create initializes a new store in a directory that must not exist.
@@ -76,7 +81,7 @@ func create(path string, ops fileOps) (result error) {
 		return err
 	}
 
-	state, err = publishSnapshot(path, data, ops)
+	state, _, err = publishSnapshot(path, data, ops)
 	if err == nil {
 		return nil
 	}
@@ -142,33 +147,33 @@ func open(path string, ops fileOps) (store *Store, result error) {
 	if _, err := syncDirectory(path, "sync store directory during open", ops); err != nil {
 		return nil, err
 	}
-	return &Store{lock: lock, snapshot: &loaded}, nil
+	return &Store{lock: lock, path: path, ops: ops, snapshotImage: loaded}, nil
 }
 
-func readSnapshotFile(path string, lockInfo os.FileInfo, ops fileOps) (loaded snapshot, result error) {
+func readSnapshotFile(path string, lockInfo os.FileInfo, ops fileOps) (loaded snapshotImage, result error) {
 	file, info, err := openExistingRegular(path, "open state.json", ops)
 	if err != nil {
-		return snapshot{}, err
+		return snapshotImage{}, err
 	}
 	defer func() {
 		result = addCleanupError(result, closeFile(file, "close state.json", ops))
 		if result != nil {
-			loaded = snapshot{}
+			loaded = snapshotImage{}
 		}
 	}()
 	if os.SameFile(lockInfo, info) {
-		return snapshot{}, failure(kindInvalidFile, "state.json must be separate from state.lock", nil)
+		return snapshotImage{}, failure(kindInvalidFile, "state.json must be separate from state.lock", nil)
 	}
 	data, err := io.ReadAll(file)
 	if err != nil {
-		return snapshot{}, failure(kindIO, "read state.json", err)
+		return snapshotImage{}, failure(kindIO, "read state.json", err)
 	}
-	loaded, err = decodeSnapshot(data)
+	loaded, err = decodeSnapshotImage(data)
 	if err != nil {
-		return snapshot{}, err
+		return snapshotImage{}, err
 	}
 	if err := ops.sync(file); err != nil {
-		return snapshot{}, failure(kindIO, "sync state.json during open", err)
+		return snapshotImage{}, failure(kindIO, "sync state.json during open", err)
 	}
 	return loaded, nil
 }
@@ -180,7 +185,11 @@ func storePath(path string) (string, error) {
 	if path == "" {
 		return "", failure(kindInvalidFile, "check store path", nil)
 	}
-	return filepath.Clean(path), nil
+	absolute, err := filepath.Abs(path)
+	if err != nil {
+		return "", fileFailure("resolve absolute store path", err)
+	}
+	return absolute, nil
 }
 
 // Close releases this handle's ownership and leaves the fixed lock file in place.
@@ -197,7 +206,9 @@ func (s *Store) Close() error {
 	}
 	lock := s.lock
 	s.lock = nil
-	s.snapshot = nil
+	s.snapshotImage = snapshotImage{}
+	s.pending = nil
+	s.blocked = nil
 	if err := lock.Close(); err != nil {
 		return failure(kindIO, "close state.lock", err)
 	}
