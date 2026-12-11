@@ -1,7 +1,9 @@
 package store
 
 import (
+	"bytes"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/OZAM0415/Orchestrator/internal/domain"
@@ -42,6 +44,38 @@ func newSnapshot(storeID string) snapshot {
 		admissions:    []admissionRecord{},
 		recentCommits: []commitReceipt{},
 	}
+}
+
+func (s snapshot) recordIndex(id domain.JobID) int {
+	return slices.IndexFunc(s.records, func(record domain.JobRecord) bool {
+		return record.Job().ID == id
+	})
+}
+
+func (s snapshot) clone() snapshot {
+	// A JobRecord is immutable through its public API. The array of records,
+	// and the admission bytes owned here, must still be independent.
+	s.records = slices.Clone(s.records)
+	s.recentCommits = slices.Clone(s.recentCommits)
+	s.admissions = slices.Clone(s.admissions)
+	for i := range s.admissions {
+		admission := &s.admissions[i]
+		admission.normalizedRequest = bytes.Clone(admission.normalizedRequest)
+		if admission.comparisonContext != nil {
+			context := bytes.Clone(*admission.comparisonContext)
+			admission.comparisonContext = &context
+		}
+	}
+	return s
+}
+
+func (s snapshot) sortForPublication() {
+	slices.SortFunc(s.records, func(a, b domain.JobRecord) int {
+		return strings.Compare(string(a.Job().ID), string(b.Job().ID))
+	})
+	slices.SortFunc(s.admissions, func(a, b admissionRecord) int {
+		return strings.Compare(a.key, b.key)
+	})
 }
 
 func (s snapshot) validate() error {

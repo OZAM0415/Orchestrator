@@ -9,56 +9,86 @@ import (
 	"reflect"
 )
 
+// snapshotImage keeps the decoded state together with the exact published bytes.
+// Once acquired, its model and byte slices are treated as immutable.
+type snapshotImage struct {
+	snapshot *snapshot
+	wire     []byte
+	body     []byte
+	checksum string
+}
+
 func encodeSnapshot(s snapshot) ([]byte, error) {
+	image, err := encodeSnapshotImage(s)
+	return image.wire, err
+}
+
+func encodeSnapshotImage(s snapshot) (snapshotImage, error) {
 	if err := s.validate(); err != nil {
-		return nil, failure(kindInvalidSnapshot, "validate snapshot before encoding: "+err.Error(), err)
+		return snapshotImage{}, failure(kindInvalidSnapshot, "validate snapshot before encoding: "+err.Error(), err)
 	}
 	dto, err := toDTO(s)
 	if err != nil {
-		return nil, codecFailure("prepare snapshot fields", err)
+		return snapshotImage{}, codecFailure("prepare snapshot fields", err)
 	}
 	if err := validateDTOText(reflect.ValueOf(dto), "snapshot"); err != nil {
-		return nil, codecFailure("encode snapshot", err)
+		return snapshotImage{}, codecFailure("encode snapshot", err)
 	}
 	body, err := json.Marshal(dto)
 	if err != nil {
-		return nil, failure(kindInvalidFormat, "encode snapshot body", err)
+		return snapshotImage{}, failure(kindInvalidFormat, "encode snapshot body", err)
 	}
-	digest := sha256.Sum256(body)
+	digest := fmt.Sprintf("%x", sha256.Sum256(body))
 	// Embed exactly the bytes that were hashed. Marshaling a RawMessage in
 	// another object can compact whitespace and alter escapes.
 	wire := make([]byte, 0, len(body)+90)
 	wire = append(wire, `{"snapshot":`...)
 	wire = append(wire, body...)
-	wire = fmt.Appendf(wire, `,"sha256":"%x"}`, digest)
-	return wire, nil
+	wire = fmt.Appendf(wire, `,"sha256":"%s"}`, digest)
+	return snapshotImage{snapshot: &s, wire: wire, body: body, checksum: digest}, nil
 }
 
 func decodeSnapshot(wire []byte) (snapshot, error) {
+	image, err := decodeSnapshotImage(wire)
+	if err != nil {
+		return snapshot{}, err
+	}
+	return *image.snapshot, nil
+}
+
+func decodeSnapshotImage(wire []byte) (snapshotImage, error) {
 	if err := validateJSONLexically(wire); err != nil {
-		return snapshot{}, failure(kindInvalidFormat, "validate snapshot JSON", err)
+		return snapshotImage{}, failure(kindInvalidFormat, "validate snapshot JSON", err)
 	}
 	envelope, err := readJSONObject(bytes.TrimSpace(wire), "file")
 	if err != nil {
-		return snapshot{}, codecFailure("decode snapshot envelope", err)
+		return snapshotImage{}, codecFailure("decode snapshot envelope", err)
 	}
 	body, hasBody := envelope["snapshot"]
 	digestRaw, hasDigest := envelope["sha256"]
 	if len(envelope) != 2 || !hasBody || !hasDigest {
-		return snapshot{}, failure(kindInvalidFormat, "snapshot envelope requires exactly snapshot and sha256", nil)
+		return snapshotImage{}, failure(kindInvalidFormat, "snapshot envelope requires exactly snapshot and sha256", nil)
 	}
 	// RawMessage is the exact object value, without the enclosing object's whitespace.
 	if len(body) == 0 || body[0] != '{' {
-		return snapshot{}, failure(kindInvalidFormat, "snapshot must be an object", nil)
+		return snapshotImage{}, failure(kindInvalidFormat, "snapshot must be an object", nil)
 	}
 	var storedDigest string
 	if len(digestRaw) == 0 || digestRaw[0] != '"' || json.Unmarshal(digestRaw, &storedDigest) != nil || !lowerHex(storedDigest, sha256.Size*2) {
-		return snapshot{}, failure(kindInvalidFormat, "sha256 must be a lower-case hexadecimal digest", nil)
+		return snapshotImage{}, failure(kindInvalidFormat, "sha256 must be a lower-case hexadecimal digest", nil)
 	}
 	if computed := fmt.Sprintf("%x", sha256.Sum256(body)); storedDigest != computed {
-		return snapshot{}, failure(kindChecksumMismatch, "verify snapshot checksum", nil)
+		return snapshotImage{}, failure(kindChecksumMismatch, "verify snapshot checksum", nil)
 	}
 
+	s, err := decodeSnapshotBody(body)
+	if err != nil {
+		return snapshotImage{}, err
+	}
+	return snapshotImage{snapshot: &s, wire: bytes.Clone(wire), body: body, checksum: storedDigest}, nil
+}
+
+func decodeSnapshotBody(body []byte) (snapshot, error) {
 	fields, err := readJSONObject(body, "snapshot")
 	if err != nil {
 		return snapshot{}, codecFailure("decode snapshot version", err)

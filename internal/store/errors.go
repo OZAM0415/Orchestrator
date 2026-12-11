@@ -17,6 +17,13 @@ const (
 	kindIO                      errorKind = "io"
 	kindInitializationUncertain errorKind = "initialization_uncertain"
 	kindInitializationCleanup   errorKind = "initialization_cleanup"
+	kindInvalidCommand          errorKind = "invalid_command"
+	kindStoreMismatch           errorKind = "store_mismatch"
+	kindBaseConflict            errorKind = "base_conflict"
+	kindTokenConflict           errorKind = "token_conflict"
+	kindStoreBlocked            errorKind = "store_blocked"
+	kindStoreClosed             errorKind = "store_closed"
+	kindRevisionExhausted       errorKind = "revision_exhausted"
 )
 
 type storeError struct {

@@ -163,42 +163,55 @@ const (
 	published
 )
 
-func publishSnapshot(dir string, data []byte, ops fileOps) (publication, error) {
-	name, err := writeTemporarySnapshot(dir, data, ops)
+type publicationPhase uint8
+
+const (
+	publicationTempCreate publicationPhase = iota
+	publicationTempPermissions
+	publicationTempWrite
+	publicationTempSync
+	publicationTempClose
+	publicationRename
+	publicationDirectorySync
+	publicationDirectoryClose
+)
+
+func publishSnapshot(dir string, data []byte, ops fileOps) (publication, publicationPhase, error) {
+	name, phase, err := writeTemporarySnapshot(dir, data, ops)
 	if err != nil {
-		return unpublished, err
+		return unpublished, phase, err
 	}
 	// The caller holds the fixed lock across publication.
 	if err := ops.rename(name, filepath.Join(dir, snapshotName)); err != nil {
-		return uncertainPublication, failure(kindIO, "rename temporary snapshot", err)
+		return uncertainPublication, publicationRename, failure(kindIO, "rename temporary snapshot", err)
 	}
 	synced, err := syncDirectory(dir, "sync store directory after rename", ops)
 	if !synced {
-		return uncertainPublication, err
+		return uncertainPublication, publicationDirectorySync, err
 	}
-	return published, err
+	return published, publicationDirectoryClose, err
 }
 
-func writeTemporarySnapshot(dir string, data []byte, ops fileOps) (name string, result error) {
+func writeTemporarySnapshot(dir string, data []byte, ops fileOps) (name string, phase publicationPhase, result error) {
 	file, err := ops.createTemp(dir, "state-*.tmp")
 	if err != nil {
-		return "", fileFailure("create temporary snapshot", err)
+		return "", publicationTempCreate, fileFailure("create temporary snapshot", err)
 	}
 	defer func() {
 		result = addCleanupError(result, closeFile(file, "close temporary snapshot", ops))
 	}()
 	if err := setNewFileMode(file, "set temporary snapshot permissions"); err != nil {
-		return "", err
+		return "", publicationTempPermissions, err
 	}
 	n, err := ops.write(file, data)
 	if err == nil && n != len(data) {
 		err = io.ErrShortWrite
 	}
 	if err != nil {
-		return "", failure(kindIO, "write temporary snapshot", err)
+		return "", publicationTempWrite, failure(kindIO, "write temporary snapshot", err)
 	}
 	if err := ops.sync(file); err != nil {
-		return "", failure(kindIO, "sync temporary snapshot", err)
+		return "", publicationTempSync, failure(kindIO, "sync temporary snapshot", err)
 	}
-	return file.Name(), nil
+	return file.Name(), publicationTempClose, nil
 }
