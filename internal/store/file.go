@@ -134,6 +134,42 @@ func openExistingRegular(path string, operation string, ops fileOps) (*os.File, 
 	return nil, nil, addCleanupError(err, closeFile(file, operation, ops))
 }
 
+// openSnapshotImage validates from the open descriptor. The caller owns that
+// same descriptor for synchronization and closing after a successful read.
+func openSnapshotImage(path string, lockInfo os.FileInfo, ops fileOps) (*os.File, snapshotImage, error) {
+	file, info, err := openExistingRegular(path, "open state.json", ops)
+	if err != nil {
+		return nil, snapshotImage{}, err
+	}
+	var image snapshotImage
+	if os.SameFile(lockInfo, info) {
+		err = failure(kindInvalidFile, "state.json must be separate from state.lock", nil)
+	} else {
+		var data []byte
+		data, err = io.ReadAll(file)
+		if err != nil {
+			err = failure(kindIO, "read state.json", err)
+		} else {
+			image, err = decodeSnapshotImage(data)
+		}
+	}
+	if err != nil {
+		return nil, snapshotImage{}, addCleanupError(err, closeFile(file, "close state.json", ops))
+	}
+	return file, image, nil
+}
+
+// syncSnapshotFile consumes file and distinguishes Sync from Close failures.
+func syncSnapshotFile(file *os.File, operation string, ops fileOps) (synced bool, result error) {
+	defer func() {
+		result = addCleanupError(result, closeFile(file, "close state.json", ops))
+	}()
+	if err := ops.sync(file); err != nil {
+		return false, failure(kindIO, operation, err)
+	}
+	return true, nil
+}
+
 func closeFile(file *os.File, operation string, ops fileOps) error {
 	if err := ops.close(file); err != nil {
 		return failure(kindIO, operation, err)
@@ -174,7 +210,36 @@ const (
 	publicationRename
 	publicationDirectorySync
 	publicationDirectoryClose
+	publicationRecoveryFileSync
+	publicationRecoveryFileClose
 )
+
+func (p publicationPhase) String() string {
+	switch p {
+	case publicationTempCreate:
+		return "temporary file creation"
+	case publicationTempPermissions:
+		return "temporary file permissions"
+	case publicationTempWrite:
+		return "temporary file write"
+	case publicationTempSync:
+		return "temporary file sync"
+	case publicationTempClose:
+		return "temporary file close"
+	case publicationRename:
+		return "snapshot rename"
+	case publicationDirectorySync:
+		return "directory sync"
+	case publicationDirectoryClose:
+		return "directory close"
+	case publicationRecoveryFileSync:
+		return "recovery file sync"
+	case publicationRecoveryFileClose:
+		return "recovery file close"
+	default:
+		return "unknown publication step"
+	}
+}
 
 func publishSnapshot(dir string, data []byte, ops fileOps) (publication, publicationPhase, error) {
 	name, phase, err := writeTemporarySnapshot(dir, data, ops)

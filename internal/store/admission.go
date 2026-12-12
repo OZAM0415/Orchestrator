@@ -13,6 +13,46 @@ const (
 	kindComparisonUnavailable errorKind = "comparison_unavailable"
 )
 
+// AdmitInput binds the normalized admission request to its prepared initial job.
+type AdmitInput struct {
+	Key                      string
+	RequestComparisonVersion uint32
+	NormalizedRequest        []byte
+	ComparisonContext        *[]byte
+	InitialJob               domain.InitialJobInput
+}
+
+func (input AdmitInput) private() admitCommand {
+	return admitCommand{
+		key: input.Key, requestComparisonVersion: input.RequestComparisonVersion,
+		normalizedRequest: input.NormalizedRequest, comparisonContext: input.ComparisonContext,
+		initialJob: input.InitialJob,
+	}
+}
+
+// AdmissionLookup describes the normalized request for an existing key.
+type AdmissionLookup struct {
+	Key                      string
+	RequestComparisonVersion uint32
+	NormalizedRequest        []byte
+	ComparisonContext        *[]byte
+}
+
+// Admit commits a prepared new job or returns an existing matching admission.
+func (s *Store) Admit(token CommitToken, input AdmitInput) (CommandResult, error) {
+	private := token.private()
+	return publicCommandResult(s.admit(private.storeID, &private, input.private()))
+}
+
+// LookupAdmission returns the current matching job for an existing key.
+// It never creates an admission or changes the stored job.
+func (s *Store) LookupAdmission(storeID string, input AdmissionLookup) (CommandResult, error) {
+	return publicCommandResult(s.admit(storeID, nil, admitCommand{
+		key: input.Key, requestComparisonVersion: input.RequestComparisonVersion,
+		normalizedRequest: input.NormalizedRequest, comparisonContext: input.ComparisonContext,
+	}))
+}
+
 // admit applies a prepared admission or looks up an existing admission when
 // token is nil. The caller must keep the token and input stable during copying.
 func (s *Store) admit(storeID string, token *commitToken, input admitCommand) (commandResult, error) {
@@ -61,7 +101,7 @@ func (s *Store) admit(storeID string, token *commitToken, input admitCommand) (c
 			return commandResult{}, err
 		}
 		record := s.snapshot.records[recordIndex]
-		return commandResult{outcome: commandExistingAdmission, receipt: receipt, record: copyAdmissionJob(record)}, nil
+		return commandResult{outcome: commandExistingAdmission, receipt: receipt, record: detachedRecord(record)}, nil
 	}
 
 	if token == nil {
@@ -88,7 +128,7 @@ func (s *Store) admit(storeID string, token *commitToken, input admitCommand) (c
 	})
 	result, err := s.commit(submitted, input.initialJob.JobID, candidate)
 	if result.outcome == commandCommitted {
-		result.record = copyAdmissionJob(record)
+		result.record = detachedRecord(record)
 	}
 	return result, err
 }
@@ -106,8 +146,4 @@ func compareAdmissionRequest(stored admissionRecord, submitted admitCommand) err
 		return failure(kindAdmissionConflict, "compare normalized admission request", nil)
 	}
 	return nil
-}
-
-func copyAdmissionJob(record domain.JobRecord) domain.JobRecord {
-	return domain.NewJobRecord(record.Job(), record.Attempts(), record.Events())
 }

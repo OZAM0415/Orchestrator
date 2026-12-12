@@ -45,23 +45,11 @@ type pendingWrite struct {
 	phase     publicationPhase
 }
 
-// Package-private commands exercise the durable path on a verified handle.
-// Future public commands and authoritative reads must also require READY.
-func (s *Store) checkAccess() error {
-	if s.lock == nil || s.snapshot == nil {
-		return failure(kindStoreClosed, "access store handle", nil)
-	}
-	if s.blocked != nil {
-		return failure(kindStoreBlocked, "access blocked store", s.blocked)
-	}
-	return nil
-}
-
 // failSnapshotIntegrity blocks further commands without replacing the image.
 // The caller holds the store mutex.
 func (s *Store) failSnapshotIntegrity(operation string) (commandResult, error) {
 	err := failure(kindInvalidSnapshot, operation, nil)
-	s.blocked = err
+	s.blockLocked(err, faultIntegrity, "receipt_integrity")
 	return commandResult{}, err
 }
 
@@ -128,17 +116,17 @@ func (s *Store) commit(token commitToken, jobID domain.JobID, candidate snapshot
 	switch publication {
 	case unpublished:
 		if !retryableBeforeRename(phase, err) {
-			s.blocked = err
+			s.blockLocked(err, classifyPublicationFault(phase, err), phase.String())
 		}
 		return commandResult{outcome: commandNotApplied}, err
 	case uncertainPublication:
 		s.pending = &pendingWrite{base: base, candidate: image, token: token, phase: phase}
-		s.blocked = err
+		s.blockLocked(err, classifyPublicationFault(phase, err), phase.String())
 		return commandResult{outcome: commandUncertain}, err
 	default: // The directory Sync succeeded, even if its Close did not.
 		s.snapshotImage = image
 		if err != nil {
-			s.blocked = err
+			s.blockLocked(err, classifyPublicationFault(phase, err), phase.String())
 		}
 		return commandResult{outcome: commandCommitted, receipt: receipt}, err
 	}

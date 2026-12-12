@@ -50,6 +50,7 @@ func openCommitFixture(t *testing.T, initial snapshot, ops fileOps) *Store {
 			t.Error(err)
 		}
 	})
+	readyStoreTest(t, handle)
 	return handle
 }
 
@@ -278,6 +279,7 @@ func TestCommitRetainsOriginalImageAndAbsolutePath(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = handle.Close() })
+	readyStoreTest(t, handle)
 	t.Chdir(t.TempDir())
 	input := cancelRequestCommand{jobID: "job-42", at: commitTestTime, eventIDs: []domain.EventID{"cancel-42"}}
 	token := commitTestToken(t, input, 0, "candidate")
