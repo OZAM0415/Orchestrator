@@ -114,7 +114,7 @@ func TestStoreCommitCrashRecovery(t *testing.T) {
 				t.Fatalf("restart exposed a change result before approval: %+v", unapproved)
 			}
 
-			session, err := reopened.openAdminSession(context.Background())
+			session, err := reopened.openAdminSession(context.Background(), nil)
 			if err != nil {
 				t.Fatal(err)
 			}

@@ -26,7 +26,7 @@ func openInactiveStoreTest(t *testing.T, ops fileOps) *Store {
 
 func testApproval(t *testing.T, s *Store, purpose ApprovalPurpose) (*adminSession, ApprovalSubmission) {
 	t.Helper()
-	session, err := s.openAdminSession(context.Background())
+	session, err := s.openAdminSession(context.Background(), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -274,7 +274,7 @@ func TestStoreApprovalRejectsCanceledConnectionBeforeCleanup(t *testing.T) {
 	s := openInactiveStoreTest(t, fileOps{})
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	session, err := s.openAdminSession(ctx)
+	session, err := s.openAdminSession(ctx, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -304,7 +304,7 @@ func TestStoreApprovalChecksConnectionAfterDurabilityVerification(t *testing.T) 
 		}
 		return err
 	}})
-	session, err := s.openAdminSession(ctx)
+	session, err := s.openAdminSession(ctx, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

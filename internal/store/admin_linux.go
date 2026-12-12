@@ -242,7 +242,17 @@ func (a *localAdminServer) serveConnection(conn *net.UnixConn) {
 		return
 	}
 
-	session, err := a.store.openAdminSession(ctx)
+	hangupFD, err := localAdminHangupFD(conn)
+	if err != nil {
+		_ = out.Encode(adminFailure(failure(kindIO, "monitor local management connection", err)))
+		return
+	}
+	defer syscall.Close(hangupFD)
+	session, err := a.store.openAdminSession(ctx, func() bool {
+		var events [1]syscall.EpollEvent
+		n, err := syscall.EpollWait(hangupFD, events[:], 0)
+		return err == nil && n == 0
+	})
 	if err != nil {
 		_ = out.Encode(adminFailure(err))
 		return
@@ -274,6 +284,32 @@ func (a *localAdminServer) serveConnection(conn *net.UnixConn) {
 			return
 		}
 	}
+}
+
+// localAdminHangupFD reports peer shutdown even with unread protocol bytes.
+// The store samples it without waiting before a management transition.
+func localAdminHangupFD(conn *net.UnixConn) (int, error) {
+	raw, err := conn.SyscallConn()
+	if err != nil {
+		return -1, err
+	}
+	watch, err := syscall.EpollCreate1(syscall.EPOLL_CLOEXEC)
+	if err != nil {
+		return -1, err
+	}
+	var registration error
+	err = raw.Control(func(fd uintptr) {
+		event := syscall.EpollEvent{Events: syscall.EPOLLRDHUP}
+		registration = syscall.EpollCtl(watch, syscall.EPOLL_CTL_ADD, int(fd), &event)
+	})
+	if err == nil {
+		err = registration
+	}
+	if err != nil {
+		_ = syscall.Close(watch)
+		return -1, err
+	}
+	return watch, nil
 }
 
 func localAdminPeerUID(conn *net.UnixConn) (uint32, error) {

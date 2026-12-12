@@ -53,8 +53,14 @@ type ApprovalSubmission struct {
 // The transport creates sessions only after verifying OS peer credentials.
 // Identity is this connection's object, never a peer-supplied identifier.
 type adminSession struct {
-	store *Store
-	ctx   context.Context
+	store         *Store
+	ctx           context.Context
+	peerConnected func() bool
+}
+
+func (session *adminSession) connected() bool {
+	// The transport's probe does not consume input or wait for socket I/O.
+	return session.ctx != nil && (session.peerConnected == nil || session.peerConnected()) && session.ctx.Err() == nil
 }
 
 type approvalEpoch struct {
@@ -72,17 +78,18 @@ func (s *Store) invalidateApprovalLocked() {
 	s.epoch = &approvalEpoch{store: s}
 }
 
-func (s *Store) openAdminSession(ctx context.Context) (*adminSession, error) {
+func (s *Store) openAdminSession(ctx context.Context, peerConnected func() bool) (*adminSession, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if err := s.checkOwnershipLocked(); err != nil {
 		return nil, err
 	}
-	if ctx == nil || ctx.Err() != nil {
+	session := &adminSession{store: s, ctx: ctx, peerConnected: peerConnected}
+	if !session.connected() {
 		return nil, failure(kindApprovalInvalid, "open live management connection", nil)
 	}
 	s.challenge = nil
-	s.session = &adminSession{store: s, ctx: ctx}
+	s.session = session
 	return s.session, nil
 }
 
@@ -99,7 +106,7 @@ func (s *Store) checkSessionLocked(session *adminSession) error {
 	if err := s.checkOwnershipLocked(); err != nil {
 		return err
 	}
-	if session == nil || s.session != session || session.store != s || session.ctx.Err() != nil {
+	if session == nil || s.session != session || session.store != s || !session.connected() {
 		return failure(kindApprovalInvalid, "match authenticated management connection", nil)
 	}
 	return nil
