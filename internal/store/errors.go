@@ -23,6 +23,9 @@ const (
 	kindTokenConflict           errorKind = "token_conflict"
 	kindStoreBlocked            errorKind = "store_blocked"
 	kindStoreClosed             errorKind = "store_closed"
+	kindStoreNotReady           errorKind = "store_not_ready"
+	kindApprovalInvalid         errorKind = "approval_invalid"
+	kindRecoveryRequired        errorKind = "recovery_required"
 	kindRevisionExhausted       errorKind = "revision_exhausted"
 )
 

@@ -59,6 +59,7 @@ func reopenAdmissionTestStore(t *testing.T, path string) *Store {
 			t.Error(err)
 		}
 	})
+	readyStoreTest(t, s)
 	return s
 }
 

@@ -517,6 +517,7 @@ func changesOpenSnapshot(t *testing.T, seed snapshot) (*Store, string) {
 			t.Error(err)
 		}
 	})
+	readyStoreTest(t, s)
 	return s, path
 }
 

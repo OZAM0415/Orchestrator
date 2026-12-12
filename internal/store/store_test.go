@@ -39,8 +39,21 @@ func TestCreateAndOpenInactiveStore(t *testing.T) {
 		t.Fatal("Open returned no validated snapshot or ownership")
 	}
 	requireEmptyInitialFile(t, path)
-	if typ := reflect.TypeFor[*Store](); typ.NumMethod() != 1 || typ.Method(0).Name != "Close" {
-		t.Fatalf("the inactive handle exposes an unexpected public method: %v", typ)
+	if state := handle.Diagnose(); state.Phase != "INACTIVE" {
+		t.Fatalf("Open unexpectedly activated the store: %+v", state)
+	}
+	typ := reflect.TypeFor[*Store]()
+	methods := make([]string, typ.NumMethod())
+	for i := range methods {
+		methods[i] = typ.Method(i).Name
+	}
+	want := []string{
+		"Admit", "AttemptDispatchAuthorization", "AttemptIntent", "AttemptObservation",
+		"AttemptReselection", "CancelCompletion", "CancelRequest", "Close", "Diagnose",
+		"Get", "List", "LookupAdmission", "ResolveCommit", "Retry", "ServeLocalAdmin",
+	}
+	if !reflect.DeepEqual(methods, want) {
+		t.Fatalf("public Store methods = %v, want %v", methods, want)
 	}
 }
 

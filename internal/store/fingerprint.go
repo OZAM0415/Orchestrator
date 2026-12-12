@@ -12,6 +12,45 @@ import (
 
 const commandFingerprintVersion uint32 = 1
 
+// PrepareCommitToken fingerprints one of the eight package-defined command
+// input values. It does not inspect a store or grant authority to mutate it.
+// Keep the input stable during the call; submission fingerprints it again.
+func PrepareCommitToken(base StoreVersion, commitID string, input any) (CommitToken, error) {
+	if !validCommitTokenKey(base.StoreID, commitID) {
+		return CommitToken{}, failure(kindInvalidCommand, "validate token key", nil)
+	}
+	var frozen fingerprintCommand
+	switch command := input.(type) {
+	case AdmitInput:
+		frozen = command.private().freeze()
+	case AttemptIntentInput:
+		frozen = command.private().freeze()
+	case AttemptReselectionInput:
+		frozen = command.private().freeze()
+	case AttemptDispatchAuthorizationInput:
+		frozen = command.private().freeze()
+	case AttemptObservationInput:
+		frozen = command.private().freeze()
+	case CancelRequestInput:
+		frozen = command.private().freeze()
+	case CancelCompletionInput:
+		frozen = command.private().freeze()
+	case RetryInput:
+		frozen = command.private().freeze()
+	default:
+		return CommitToken{}, failure(kindInvalidCommand, "identify supported command input value", nil)
+	}
+	token := CommitToken{
+		StoreID: base.StoreID, BaseRevision: base.Revision, CommitID: commitID, FingerprintVersion: commandFingerprintVersion,
+	}
+	fingerprint, err := commandFingerprint(token.private(), frozen)
+	if err != nil {
+		return CommitToken{}, failure(kindInvalidCommand, "compute command fingerprint", err)
+	}
+	token.Fingerprint = fingerprint
+	return token, nil
+}
+
 type fingerprintCommand interface {
 	name() string
 	encode(*fingerprintEncoder)

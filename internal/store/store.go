@@ -2,6 +2,7 @@
 package store
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
@@ -21,8 +22,15 @@ type Store struct {
 	ops  fileOps
 
 	snapshotImage
+	phase   storePhase
 	blocked error
+	fault   storeFault
 	pending *pendingWrite
+
+	epoch       *approvalEpoch
+	session     *adminSession
+	challenge   *issuedApproval
+	adminCancel context.CancelFunc
 }
 
 // Create initializes a new store in a directory that must not exist.
@@ -108,7 +116,7 @@ func newStoreID() (string, error) {
 }
 
 // Open verifies an existing snapshot and holds its exclusive lock until Close.
-// The returned Store is inactive and requires an execution approval not provided here.
+// The returned Store is inactive until it receives a local operational approval.
 func Open(path string) (*Store, error) {
 	return open(path, fileOps{})
 }
@@ -147,33 +155,18 @@ func open(path string, ops fileOps) (store *Store, result error) {
 	if _, err := syncDirectory(path, "sync store directory during open", ops); err != nil {
 		return nil, err
 	}
-	return &Store{lock: lock, path: path, ops: ops, snapshotImage: loaded}, nil
+	store = &Store{lock: lock, path: path, ops: ops, snapshotImage: loaded}
+	store.invalidateApprovalLocked()
+	return store, nil
 }
 
-func readSnapshotFile(path string, lockInfo os.FileInfo, ops fileOps) (loaded snapshotImage, result error) {
-	file, info, err := openExistingRegular(path, "open state.json", ops)
+func readSnapshotFile(path string, lockInfo os.FileInfo, ops fileOps) (snapshotImage, error) {
+	file, loaded, err := openSnapshotImage(path, lockInfo, ops)
 	if err != nil {
 		return snapshotImage{}, err
 	}
-	defer func() {
-		result = addCleanupError(result, closeFile(file, "close state.json", ops))
-		if result != nil {
-			loaded = snapshotImage{}
-		}
-	}()
-	if os.SameFile(lockInfo, info) {
-		return snapshotImage{}, failure(kindInvalidFile, "state.json must be separate from state.lock", nil)
-	}
-	data, err := io.ReadAll(file)
-	if err != nil {
-		return snapshotImage{}, failure(kindIO, "read state.json", err)
-	}
-	loaded, err = decodeSnapshotImage(data)
-	if err != nil {
+	if _, err := syncSnapshotFile(file, "sync state.json during open", ops); err != nil {
 		return snapshotImage{}, err
-	}
-	if err := ops.sync(file); err != nil {
-		return snapshotImage{}, failure(kindIO, "sync state.json during open", err)
 	}
 	return loaded, nil
 }
@@ -205,10 +198,18 @@ func (s *Store) Close() error {
 		return nil
 	}
 	lock := s.lock
+	s.phase = phaseClosed
+	s.challenge = nil
+	s.epoch = nil
+	s.session = nil
+	if cancel := s.adminCancel; cancel != nil {
+		cancel()
+	}
 	s.lock = nil
 	s.snapshotImage = snapshotImage{}
 	s.pending = nil
 	s.blocked = nil
+	s.fault = storeFault{}
 	if err := lock.Close(); err != nil {
 		return failure(kindIO, "close state.lock", err)
 	}
