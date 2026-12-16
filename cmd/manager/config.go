@@ -1,21 +1,31 @@
 package main
 
 import (
+	"errors"
 	"flag"
 	"fmt"
 	"io"
-	"net"
 	"time"
 
+	"github.com/OZAM0415/Orchestrator/cmd/internal/serviceconfig"
+	"github.com/OZAM0415/Orchestrator/internal/httpauth"
 	"github.com/OZAM0415/Orchestrator/internal/logging"
 )
 
 type config struct {
-	ListenAddress     string
-	ReadHeaderTimeout time.Duration
-	ShutdownTimeout   time.Duration
-	LogLevel          string
-	LogFormat         string
+	ListenAddress             string
+	ReadHeaderTimeout         time.Duration
+	ShutdownTimeout           time.Duration
+	LogLevel                  string
+	LogFormat                 string
+	auth, agentFile           serviceconfig.Option
+	inbound                   httpauth.Inbound
+	authExplicit              bool
+	remoteListen              bool
+	managerFile, url, timeout serviceconfig.Option
+	outbound                  httpauth.Outbound
+	AgentURL                  string
+	AgentTimeout              time.Duration
 }
 
 func parseConfig(program string, args []string, output io.Writer) (config, error) {
@@ -27,34 +37,73 @@ func parseConfig(program string, args []string, output io.Writer) (config, error
 		LogFormat:         logging.DefaultFormat,
 	}
 	flags := flag.NewFlagSet(program, flag.ContinueOnError)
-	flags.SetOutput(output)
 	flags.StringVar(&cfg.ListenAddress, "listen", cfg.ListenAddress, "Manager HTTP listen address")
 	flags.StringVar(&cfg.LogLevel, "log-level", cfg.LogLevel, "Minimum log level: debug, info, warn, or error")
 	flags.StringVar(&cfg.LogFormat, "log-format", cfg.LogFormat, "Log output format: text or json")
-	if err := flags.Parse(args); err != nil {
+	cfg.auth.Bind(flags, "auth", "HTTP authentication: none (default) or bearer")
+	cfg.agentFile.Bind(flags, "agent-token-file", "Absolute path to the Agent bearer token file")
+	cfg.managerFile.Bind(flags, "manager-token-file", "Absolute path to the Manager bearer token file")
+	cfg.url.Bind(flags, "agent-url", "Agent origin (default http://127.0.0.1:8091)")
+	cfg.timeout.Bind(flags, "agent-timeout", "Agent status timeout (default 2s)")
+	if err := serviceconfig.Parse(flags, args, output); err != nil {
 		return config{}, err
 	}
 	return cfg, nil
 }
 
-func (cfg config) validate() error {
+func (cfg *config) loadEnvironment(lookup func(string) (string, bool)) error {
+	mode, explicit, err := serviceconfig.AuthMode(cfg.auth, lookup)
+	if err != nil {
+		return err
+	}
+	agentToken, err := serviceconfig.Token(mode, "ORCHESTRATOR_AGENT_TOKEN", cfg.agentFile, lookup)
+	if err != nil {
+		return err
+	}
+	managerToken, err := serviceconfig.Token(mode, "ORCHESTRATOR_MANAGER_TOKEN", cfg.managerFile, lookup)
+	if err != nil {
+		return err
+	}
+	if mode == httpauth.Bearer && managerToken == agentToken {
+		return errors.New("ORCHESTRATOR_MANAGER_TOKEN and ORCHESTRATOR_AGENT_TOKEN must differ")
+	}
+	origin, ok := cfg.url.Resolve(lookup, "ORCHESTRATOR_AGENT_URL")
+	if !ok {
+		origin = "http://127.0.0.1:8091"
+	} else if origin == "" {
+		return errors.New("ORCHESTRATOR_AGENT_URL must not be empty")
+	}
+	timeout := 2 * time.Second
+	if value, ok := cfg.timeout.Resolve(lookup, "ORCHESTRATOR_AGENT_TIMEOUT"); ok {
+		timeout, err = time.ParseDuration(value)
+		if err != nil || timeout <= 0 {
+			return errors.New("ORCHESTRATOR_AGENT_TIMEOUT must be a positive duration")
+		}
+	}
+	in, err := httpauth.NewInbound(mode, managerToken)
+	if err != nil {
+		return err
+	}
+	out, err := httpauth.NewOutbound(mode, agentToken)
+	if err != nil {
+		return err
+	}
+	cfg.inbound, cfg.outbound, cfg.authExplicit = in, out, explicit
+	cfg.AgentURL, cfg.AgentTimeout = origin, timeout
+	return nil
+}
+
+func (cfg *config) validate() error {
 	if cfg.ReadHeaderTimeout <= 0 {
 		return fmt.Errorf("read header timeout must be positive, got %s", cfg.ReadHeaderTimeout)
 	}
 	if cfg.ShutdownTimeout <= 0 {
 		return fmt.Errorf("shutdown timeout must be positive, got %s", cfg.ShutdownTimeout)
 	}
-	if cfg.ListenAddress == "" {
-		// net.Listen accepts an empty TCP address as an unspecified host and port.
-		return nil
-	}
-
-	_, port, err := net.SplitHostPort(cfg.ListenAddress)
+	address, remote, err := serviceconfig.ListenAddress(cfg.ListenAddress, cfg.inbound.Mode(), cfg.authExplicit)
 	if err != nil {
-		return fmt.Errorf("invalid listen address %q: %w", cfg.ListenAddress, err)
+		return err
 	}
-	if _, err := net.LookupPort("tcp", port); err != nil {
-		return fmt.Errorf("invalid listen address %q: %w", cfg.ListenAddress, err)
-	}
+	cfg.ListenAddress, cfg.remoteListen = address, remote
 	return nil
 }

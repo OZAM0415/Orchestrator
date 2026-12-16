@@ -12,7 +12,8 @@ import (
 	"os/signal"
 	"syscall"
 
-	"github.com/OZAM0415/Orchestrator/internal/healthz"
+	"github.com/OZAM0415/Orchestrator/cmd/internal/serviceconfig"
+	"github.com/OZAM0415/Orchestrator/internal/agent"
 	"github.com/OZAM0415/Orchestrator/internal/httpserver"
 	"github.com/OZAM0415/Orchestrator/internal/logging"
 )
@@ -37,7 +38,9 @@ func main() {
 		os.Exit(1)
 	}
 
-	err = cfg.validate()
+	if err = cfg.loadEnvironment(os.LookupEnv); err == nil {
+		err = cfg.validate()
+	}
 	if err == nil {
 		err = run(cfg, logger)
 	}
@@ -48,6 +51,15 @@ func main() {
 }
 
 func run(cfg config, logger *slog.Logger) error {
+	provider, err := agent.NewStatusProvider(nil)
+	if err != nil {
+		return err
+	}
+	handler, err := agent.NewHandler(cfg.inbound, provider, cfg.remoteListen)
+	if err != nil {
+		return fmt.Errorf("configure Agent routes: %w", err)
+	}
+
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
@@ -57,15 +69,10 @@ func run(cfg config, logger *slog.Logger) error {
 	}
 
 	server := &http.Server{
-		Handler:           newHandler(),
+		Handler:           handler,
 		ReadHeaderTimeout: cfg.ReadHeaderTimeout,
 	}
+	serviceconfig.WarnRemote(logger, cfg.inbound.Mode(), cfg.remoteListen, false)
 	logger.Info("HTTP server listening", "event", "server.started", "address", listener.Addr().String())
 	return httpserver.Serve(ctx, logger, server, listener, cfg.ShutdownTimeout)
-}
-
-func newHandler() http.Handler {
-	mux := http.NewServeMux()
-	mux.HandleFunc("GET /healthz", healthz.Handler)
-	return mux
 }

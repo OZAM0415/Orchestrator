@@ -2,7 +2,7 @@
 
 Orchestrator는 오래 걸리는 작업을 접수하고, 워커가 수행한 각 실행의 결과를 기록하는 Go 기반 작업 관리 시스템이다. 첫 적용 대상은 텍스트 생성이다. 호출자는 추론이 끝날 때까지 HTTP 연결을 유지할 필요 없이 Job ID로 진행 상황과 결과를 조회한다.
 
-현재 Manager와 Agent의 HTTP 진입점과 `GET /healthz`를 구현했다. 첫 구현 목표는 Manager 한 대와 단일 슬롯 Agent 한 대에서 `ai.text.generate` 작업을 끝까지 처리하는 것이다.
+현재 두 서비스의 `GET /healthz`와 상태 조회를 사용할 수 있다. Manager의 `GET /v1/workers`가 Agent의 `GET /v1/status`를 호출한다. 실제 실행기는 아직 연결되지 않아 기본 응답은 `NOT_READY`다. Job 접수와 실행은 [첫 번째 릴리스 로드맵](docs/roadmap/first-release.md)의 후속 단계다.
 
 주요 결정의 배경과 검증 기준은 [아키텍처 결정 기록(ADR)](docs/adr/README.md)에서 확인할 수 있다.
 
@@ -37,6 +37,54 @@ curl -fsS http://127.0.0.1:8091/healthz
 
 Manager와 Agent는 `Ctrl+C`(SIGINT) 또는 SIGTERM을 받으면 새 TCP 연결을 받지 않고 진행 중인 HTTP 요청이 끝나기를 최대 10초 기다린다. 대기 중에 종료 신호가 다시 와도 처음 시작한 제한 시간으로 정리를 계속한다. 요청이 모두 끝나면 종료 코드 0을 반환한다. 제한 시간이 지나면 남은 연결을 닫고 오류를 기록한 뒤 종료 코드 1을 반환한다.
 
+### 상태 조회
+
+두 서비스가 기동하면 상태 경로가 항상 등록된다. 기본 루프백에서 별도 설정 없이 요청할 수 있다. 기존에 토큰만 설정했다면 **두 서비스 모두 `-auth=bearer` 또는 `ORCHESTRATOR_AUTH=bearer`를 추가해야 한다.**
+
+```bash
+curl -q --noproxy '*' -fsS http://127.0.0.1:8091/v1/status
+curl -q --noproxy '*' -fsS http://127.0.0.1:8080/v1/workers
+```
+
+**HTTP 200만으로 Agent의 정상 여부를 판단할 수 없다.** `workers[0].status`가 있으면 `accepting`과 `reason`을 확인한다. 실행기 미연결 시 `NOT_READY`다. `status`가 `null`이면 개별 `error_code`를 확인한다. `reachable`은 Agent 응답 헤더 수신 여부다. [응답 예시·오류 코드·16 KiB 응답 제한](docs/design/communication-contract.md#상태-조회)
+
+| CLI | 환경변수 | 의미와 기본값 |
+| --- | --- | --- |
+| `-auth` | `ORCHESTRATOR_AUTH` | 프로세스별 `none` (기본) 또는 `bearer` |
+| `-agent-url` | `ORCHESTRATOR_AGENT_URL` | Manager 전용. 기본 `http://127.0.0.1:8091`. 사용자 정보·하위 경로·쿼리·프래그먼트 없는 HTTP(S) 원점 |
+| `-agent-timeout` | `ORCHESTRATOR_AGENT_TIMEOUT` | Manager 전용. 연결부터 본문 읽기까지 양의 기간. 기본 `2s` |
+| `-manager-token-file` | `ORCHESTRATOR_MANAGER_TOKEN_FILE` | Manager 수신 토큰 파일의 절대 경로 |
+| `-agent-token-file` | `ORCHESTRATOR_AGENT_TOKEN_FILE` | Agent 수신과 Manager 송신에 쓰는 토큰 파일의 절대 경로 |
+| 없음 | `ORCHESTRATOR_MANAGER_TOKEN`, `ORCHESTRATOR_AGENT_TOKEN` | 각 파일 대신 사용할 수 있는 토큰 원문. CLI 원문 옵션 없음 |
+
+[ADR 0005](docs/adr/0005-configuration-policy.md)에 따라 명시한 CLI가 같은 환경변수보다 우선한다. 다음 순서는 YAML과 기본값이며 현재 YAML 로더는 없다. 명시적 빈 값과 미지원 방식은 거절한다. 인증과 파일 경로, Agent URL·기한 옵션의 중복과 남는 위치 인수도 허용하지 않는다.
+
+- **none**은 자격 설정 없이 사용한다. 상태 경로에 Authorization 헤더를 보내면 400이다. 루프백 수신에서는 Host가 루프백 IP 또는 `localhost`여야 한다. `/healthz`에는 이 검사를 적용하지 않는다.
+- **bearer**는 자격마다 원문 또는 파일 중 하나를 요구한다. Manager에는 서로 다른 두 토큰을, Agent에는 Agent용 토큰만 제공한다. 자격을 누락하거나 공급원이 충돌하면 기동에 실패한다. Bearer 인증 실패 시 401이며 자동으로 무인증 재시도를 하지 않는다.
+- **통신 범위**는 로컬 개발 및 격리된 테스트다. 비루프백 무인증 수신이나 Agent 조회에는 해당 프로세스에서 명시적으로 `none`을 선택해야 한다. 원격 방향마다 기동 시 WARN을 기록한다. `0.0.0.0`으로 수신하는 컨테이너도 이 조건을 따른다. 평문 Bearer 통신은 루프백으로 제한한다. 비루프백 Bearer 송신은 인증서를 검증하는 HTTPS만 허용한다. 현재 HTTP 서버에는 TLS 종료 기능이 없다. 운영 배포 전 인증서·프록시·컨테이너 통신과 접근 정책을 별도 검토한다.
+
+파일은 기동 시 한 번 읽는다. 신뢰할 수 있는 디렉터리의 일반 파일에 서비스별로 충분한 길이의 독립적인 난수를 저장한다. 16 KiB 이하이며 마지막 개행 한 번만 허용한다. 최종 심볼릭 링크, 빈 값, 공백과 잘못된 토큰 문법은 거절한다. 파일과 비밀 원문을 Git에 추가하지 않는다. 준비된 파일이 있다면 각각 별도 터미널에서 실행한다.
+
+```bash
+go run ./cmd/agent -auth=bearer -agent-token-file=/run/secrets/agent_token
+```
+
+```bash
+go run ./cmd/manager -auth=bearer -manager-token-file=/run/secrets/manager_token \
+  -agent-token-file=/run/secrets/agent_token
+```
+
+호출자는 Bash에서 셸 추적을 끄고 Manager 토큰만 헤더로 전달한다.
+
+```bash
+set +x
+read -rs -p 'Manager token> ' token
+printf 'Authorization: Bearer %s\n' "$token" | curl -q --noproxy '*' -fsS -H @- http://127.0.0.1:8080/v1/workers
+unset token
+```
+
+[직접 실행과 코드 학습](docs/design/http-authentication-walkthrough.md) · [인증 설계와 배포 전환](docs/design/http-authentication.md) · [ADR 0008](docs/adr/0008-status-http-authentication.md)
+
 ### 로그
 
 두 서비스는 로그를 stderr에 출력한다. `-log-level`로 `debug`, `info`, `warn`, `error` 중 최소 기록 레벨을 선택하고, `-log-format`으로 `text` 또는 `json`을 선택한다. 옵션 값은 대소문자를 구분하지 않는다.
@@ -48,6 +96,8 @@ go run ./cmd/manager -log-level debug -log-format json
 `component` 값은 서비스에 따라 `manager` 또는 `agent`다. `msg`는 사람이 읽는 메시지이고, `event`는 `server.started`나 `server.shutdown.completed`처럼 생명주기 상태를 식별하는 값이다. `warn` 또는 `error`에서는 INFO 레벨의 시작과 정상 종료 로그가 필터링되므로 기동 여부는 `/healthz`로 확인한다.
 
 ## 시스템 구성
+
+아래 구조와 Job 실행 흐름은 첫 릴리스 목표다. 현재 상태 조회는 State Store를 열거나 원격 실행을 시작하지 않는다.
 
 ```mermaid
 flowchart LR
@@ -87,13 +137,15 @@ Manager는 Job과 관련 Attempt·Event를 하나의 레코드로 갱신한다. 
 
 ### HTTP 인터페이스
 
+현재 생존 확인과 상태 조회는 [상태 조회](#상태-조회)를 참고한다. 다음 표는 향후 연결할 작업 처리 흐름이다.
+
 | 호출 방향 | 주요 요청 |
 | --- | --- |
 | 호출자 → Manager | `POST /v1/jobs`로 접수하고 `GET /v1/jobs/{id}`로 결과를 조회한다. `GET /v1/jobs/{id}/attempts`와 `GET /v1/jobs/{id}/events`는 이력을 반환한다. |
 | 호출자 → Manager | `POST /v1/jobs/{id}/cancel`은 취소 의도를 저장하고 `202 Accepted`를 반환한다. 호출자는 이후 Job 조회로 취소 완료를 확인한다. |
 | Manager → Agent | `GET /v1/status`로 준비 상태를 확인하고 `POST /v1/attempts`로 시작한다. `GET /v1/attempts/{id}`로 실행을 관찰하고 `POST /v1/attempts/{id}/cancel`로 중단을 요청한다. |
 
-Manager API와 Agent API는 각각 별도의 Bearer 토큰으로 인증한다. 두 서비스의 `GET /healthz`는 프로세스 생존을 확인한다. 호출자는 Manager의 `GET /v1/workers`에서 Agent 연결, 추론 준비 상태, 슬롯 가용 여부를 확인할 수 있다.
+작업 처리 API에는 별도 서비스 인증을 적용한다. R01 상태 조회의 기본 무인증 설정을 상속하지 않는다. 두 서비스의 `GET /healthz`는 프로세스 생존을 확인한다. 호출자는 Manager의 `GET /v1/workers`에서 Agent 연결, 추론 준비 상태, 슬롯 가용 여부를 확인할 수 있다.
 
 ## 실패 처리와 복구
 
@@ -115,7 +167,7 @@ Manager API와 Agent API는 각각 별도의 Bearer 토큰으로 인증한다. �
 
 1. **작업 모델과 실행 규약** — Job·Attempt·Event 모델, 상태 전이 및 `JobRecord` 변경 후보 생성을 구현했다. 시작·조회·취소·복구의 통신 계약을 정의했다. 실제 발송은 원격 실행 단계에서 연결한다.
 2. **접수와 저장** — State Store의 영속 코덱, 원자적 저장, 접수 멱등성, 커밋 대조와 장애 복구를 구현했다. Linux의 `storectl`은 단독 저장소의 진단·복구·운영 승인을 제공한다. Manager 서비스 연결과 실제 ext4 전원 장애 수용은 후속 단계다. [커밋 복구와 로컬 관리](docs/design/state-store.md#커밋-복구와-로컬-관리)
-3. **원격 실행** — 저장소의 장애 복구 수용 검증을 마친 뒤 Manager와 단일 슬롯 Agent를 연결하고 텍스트 생성 한 건이 접수부터 결과 조회까지 이어지는지 검증한다.
-4. **복구와 배포** — 취소 경합, 시간 초과, 재시도, 프로세스 재시작을 검증한다. Manager와 Agent를 독립적으로 빌드하고 호환 버전을 고정해 배포한다.
+3. **상태 조회와 기능 개발** — 두 서비스의 읽기 전용 상태 조회를 구현했다. 이후 작업 접수, 실행, 취소, 시간 초과, 재시도와 장애 복구는 격리된 자동 테스트에서 기능별로 연결한다.
+4. **운영 수용과 배포** — 저장소의 장애 복구와 실제 내구성 수용을 마친 뒤 Manager 진입점의 Store 소유와 실제 원격 발송을 연결한다. 독립 빌드한 서비스의 배포 호환성과 실제 텍스트 생성을 검증한다. [단계별 완료 조건](docs/roadmap/first-release.md#개발-단계와-완료-조건)
 
 Agent의 접수·종결·차단 기록은 인스턴스 생존 기간 동안 보존한다. 완료 Job·Event의 보존 기간과 Agent의 기록 용량 관리는 후속 설계 과제다. 실행량이 늘어날 때는 다중 Agent 스케줄링, MariaDB 기반 상태 저장, Redis Streams를 통한 작업 전달을 검토한다. Kubernetes Job과 Python Task Runtime은 같은 실행 규약으로 연결할 수 있는 확장 후보다.

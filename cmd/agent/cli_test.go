@@ -9,6 +9,7 @@ import (
 	"net"
 	"os"
 	"os/exec"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -35,8 +36,8 @@ func TestCLIExitCodes(t *testing.T) {
 		flag       string
 		diagnostic string
 	}{
-		{name: "unknown flag", flag: "-unknown", diagnostic: "flag provided but not defined: -unknown"},
-		{name: "missing flag value", flag: "-listen", diagnostic: "flag needs an argument: -listen"},
+		{name: "unknown flag", flag: "-unknown", diagnostic: "invalid command-line arguments"},
+		{name: "missing flag value", flag: "-listen", diagnostic: "invalid command-line arguments"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			stderr := runAgentCLI(t, 2, tt.flag)
@@ -55,7 +56,47 @@ func TestCLIExitCodes(t *testing.T) {
 
 	t.Run("invalid listen address", func(t *testing.T) {
 		stderr := runAgentCLI(t, 1, "-log-format", "json", "-listen", "localhost")
-		checkAgentCLIError(t, stderr, `invalid listen address "localhost"`)
+		checkAgentCLIError(t, stderr, "invalid listen address")
+	})
+
+	t.Run("invalid token", func(t *testing.T) {
+		env := []string{"ORCHESTRATOR_AGENT_TOKEN=invalid secret-marker"}
+		stderr := runAgentCLIWithEnv(t, 1, env, "-auth=bearer", "-log-format=json", "-listen=malformed")
+		if strings.Contains(stderr, "secret-marker") {
+			t.Fatal("token leaked in Agent output")
+		}
+		checkAgentCLIError(t, stderr, "ORCHESTRATOR_AGENT_TOKEN")
+	})
+
+	t.Run("reject unsafe credentials", func(t *testing.T) {
+		for _, args := range [][]string{
+			{"-listen=-agent-token-file=/secret-marker"},
+			{"-auth=secret-marker"},
+			{"-auth=bearer", "-agent-token-file=/missing/secret-marker"},
+			{"-auth=none", "-agent-token-file=/secret-marker"},
+		} {
+			stderr := runAgentCLI(t, 1, args...)
+			if strings.Contains(stderr, "secret-marker") {
+				t.Fatal("sensitive argument exposed")
+			}
+		}
+		for _, args := range [][]string{
+			{"-listen", "-agent-token-file=/secret-marker"},
+			{"-agent-token=secret-marker"},
+			{"--", "-auth=secret-marker"},
+			{"-agent-token-file=/secret-marker", "-agent-token-file=/secret-marker"},
+		} {
+			stderr := runAgentCLI(t, 2, args...)
+			if strings.Contains(stderr, "secret-marker") || strings.Count(stderr, "Usage of ") != 1 {
+				t.Fatal("unsafe CLI diagnostic")
+			}
+		}
+	})
+	t.Run("help before environment validation", func(t *testing.T) {
+		stderr := runAgentCLIWithEnv(t, 0, []string{"ORCHESTRATOR_AGENT_TOKEN="}, "-h")
+		if !strings.HasPrefix(stderr, "Usage of ") {
+			t.Error("expected usage despite invalid environment")
+		}
 	})
 
 	t.Run("occupied listen address", func(t *testing.T) {
@@ -73,16 +114,23 @@ func TestCLIExitCodes(t *testing.T) {
 func agentCLICommand(ctx context.Context, args ...string) *exec.Cmd {
 	childArgs := append([]string{"-test.run=^TestCLIExitCodes$", "--"}, args...)
 	child := exec.CommandContext(ctx, os.Args[0], childArgs...)
-	child.Env = append(os.Environ(), agentCLIChildEnv+"=1")
+	env := slices.DeleteFunc(os.Environ(), func(s string) bool { return strings.HasPrefix(s, "ORCHESTRATOR_") })
+	child.Env = append(env, agentCLIChildEnv+"=1")
 	return child
 }
 
 func runAgentCLI(t *testing.T, wantCode int, args ...string) string {
 	t.Helper()
+	return runAgentCLIWithEnv(t, wantCode, nil, args...)
+}
+
+func runAgentCLIWithEnv(t *testing.T, wantCode int, env []string, args ...string) string {
+	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
 
 	child := agentCLICommand(ctx, args...)
+	child.Env = append(child.Env, env...)
 	var stderr bytes.Buffer
 	child.Stderr = &stderr
 	err := child.Run()
