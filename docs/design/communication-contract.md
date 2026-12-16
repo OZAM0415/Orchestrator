@@ -2,7 +2,9 @@
 
 **상태** 검토 완료
 
-**관련 작업** [Issue #32 — Manager–Agent Communication Contract](https://github.com/OZAM0415/Orchestrator/issues/32)
+**관련 작업** [Issue #32 — Manager–Agent Communication Contract](https://github.com/OZAM0415/Orchestrator/issues/32) · [Issue #56 — 상태 조회](https://github.com/OZAM0415/Orchestrator/issues/56)
+
+R01에서 두 서비스의 생존 확인과 [상태 조회](#상태-조회)를 연결했다. Attempt 시작·조회·취소·복구는 후속 단계의 설계 계약이다. [첫 번째 릴리스 로드맵](../roadmap/first-release.md)
 
 **복구 정책** [ADR 0006 — Attempt 전송 불확실성과 장애 복구](../adr/0006-attempt-dispatch-and-recovery.md)을 따른다.
 
@@ -27,7 +29,7 @@
 
 ## 상태·시작·조회·취소 계약
 
-**상태 조회.** `/healthz`는 프로세스 생존을 확인한다. 인증된 `/v1/status`는 실제 인스턴스 ID, 실행기 준비, 슬롯 총량과 가용량, 신규 접수 가능 여부와 사유를 반환한다. 상태 조회는 슬롯을 예약하지 않는다. Agent는 신규 시작 처리에서 슬롯과 접수 여부를 결정한다. 기존 접수·종결·차단 기록을 반환하는 경로는 신규 접수 제한과 분리한다.
+**상태 조회.** `/healthz`는 프로세스 생존을 확인한다. `/v1/status`는 실제 인스턴스 ID, 실행기 준비, 슬롯 총량과 가용량, 신규 접수 가능 여부와 사유를 반환한다. 상태 조회는 슬롯을 예약하지 않는다. Agent는 신규 시작 처리에서 슬롯과 접수 여부를 결정한다. 기존 접수·종결·차단 기록을 반환하는 경로는 신규 접수 제한과 분리한다.
 
 **시작.** Manager는 실행 의도와 현재 바인딩의 전송 가능 기록을 영속적으로 확정한 뒤 고정 입력을 보낸다. Agent는 인증, 통신 버전, 대상과 시도 식별자를 검사한다. 기존 접수의 입력 일치, 차단 기록 확인, 신규 요청의 준비 상태·슬롯·기록 보존 용량 확인, 실행 접수 기록을 하나의 결정으로 처리한다. 최초 접수에만 슬롯과 제한 시간을 할당한다. [도메인 모델의 중복 접수](domain-model.md#중복-접수와-취소) · [ADR 0002](../adr/0002-attempt-timeout.md)
 
@@ -94,12 +96,100 @@ Agent 인스턴스가 살아 있는 동안 접수 기록, 종결 결과와 Tombs
 
 새 Agent는 이전 인스턴스 ID로 온 명령을 접수하지 않는다. 이 검사는 새 인스턴스의 접수만 막는다. 구 인스턴스의 접수 여부는 퇴역 근거로, 외부 Executor의 종료와 부수 효과는 실행기 계약으로 판단한다. 계약의 중복 방지 범위는 같은 인스턴스와 Attempt의 접수이며 외부 실행의 물리적인 Exactly-once를 보장하지 않는다. 구체적인 용량 예약·상한, 종결 결과의 크기 제한, 메모리 관리와 인스턴스 교체 구현은 후속 Agent 및 운영 설계에 둔다. [도메인 모델의 복구 판단](domain-model.md#복구-판단의-경계)
 
+## 상태 조회
+
+[ADR 0008](../adr/0008-status-http-authentication.md)에 따라 두 상태 경로는 정상 기동 시 항상 등록한다. [인증 방식·기동 옵션](../../README.md#상태-조회)은 프로세스별로 선택한다. 이 계약은 Job이나 Attempt의 명령 권한, 실행 근거, 로컬 관리 승인에 적용하지 않는다.
+
+두 서비스의 `GET /healthz`는 인증이나 하위 호출 없이 프로세스가 응답할 수 있으면 `200 {"status":"ok"}`를 반환한다. Executor 준비 상태나 슬롯 가용성을 검사하지 않는다.
+
+### 요청과 인증
+
+호출자가 Manager에 요청하면 Manager가 고정된 Agent 한 대에 새 요청을 만든다. 본문은 필요 없다. 기본 `none` 요청은 아래와 같다.
+
+```http
+GET /v1/workers HTTP/1.1
+Host: 127.0.0.1:8080
+```
+
+```http
+GET /v1/status HTTP/1.1
+Host: 127.0.0.1:8091
+Accept: application/json
+Cache-Control: no-cache
+```
+
+| 상태 경로 | 수신 검사와 실패 응답 | Manager에서 Agent로 보내는 헤더 |
+| --- | --- | --- |
+| `none` | 루프백 수신에서 외부 Host는 400 `INVALID_HOST`. Authorization 헤더가 있으면 빈 값·중복도 400 `UNEXPECTED_AUTHORIZATION` | Authorization 생략 |
+| `bearer` | `Authorization: Bearer <해당 서비스 토큰>` 한 개. 누락·중복·불일치 시 401 `UNAUTHORIZED`와 `WWW-Authenticate: Bearer` | Agent 전용 Bearer 토큰 |
+
+수신 거절은 하위 호출보다 앞선다. Manager는 호출자의 자격·쿠키를 전달하지 않는다. 오류 본문은 `{"error":{"code":"UNAUTHORIZED","message":"Authentication required"}}` 형식이다. 서비스 내부 처리 실패는 500 `INTERNAL_ERROR`다. HEAD에는 GET과 같은 정책을 적용하고 서버가 본문을 생략한다. 다른 메서드는 405다.
+
+두 방식의 상태 GET·HEAD 응답은 `Cache-Control: no-store`를 사용한다. Manager는 요청마다 한 번 조회하며 백그라운드 조회, 캐시, 애플리케이션 재시도, 리다이렉트 추적 및 환경 프록시를 사용하지 않는다. 상위 요청 취소를 전달하고 기본 2초 기한을 적용한다. TCP 연결과 TLS 협상에도 각각 같은 상한을 둔다. 클라이언트와 전송 객체는 공유하되, 유휴 연결로 유입된 비정상 데이터가 표준 로그에 노출되지 않도록 조회마다 HTTP/1.1 연결을 닫는다.
+
+평문 Bearer 통신은 루프백 개발·테스트에 한정한다. 비루프백 무인증은 격리 환경에서 `none`을 명시하고 방향별 기동 경고를 확인한다. [주소·Host 검증](http-authentication.md#네트워크-노출-정책)을 따른다. 서비스 간 운영 통신에는 HTTPS를 적용하고 배포별 TLS 구성은 추후 확정한다.
+
+### Agent 응답
+
+실행기가 연결되지 않은 현재 Agent의 HTTP 200 응답 예시다.
+
+```json
+{
+  "agent_instance_id": "agent-0123456789abcdef0123456789abcdef",
+  "executor_ready": false,
+  "slots_total": 1,
+  "slots_available": 1,
+  "accepting": false,
+  "reason": "NOT_READY"
+}
+```
+
+Agent는 시작할 때 암호학적 난수 128비트를 소문자 16진수로 인코딩하고 `agent-`를 붙인다. 이 ID는 한 인스턴스에서 유지되며 재기동하면 새로 발급한다. Manager는 이를 영문자·숫자·점·밑줄·하이픈으로 구성된 비어 있지 않은 식별자로 취급한다. 장기적인 논리 Worker ID는 별도 개념이다.
+
+| executor_ready | slots_total | slots_available | accepting | reason |
+| --- | --- | --- | --- | --- |
+| false | 1 | 0 또는 1 | false | `NOT_READY` |
+| true | 1 | 0 | false | `BUSY` |
+| true | 1 | 1 | true | `READY` |
+
+실행기 미준비가 슬롯 부족보다 우선한다. 상태는 조회 시점의 관찰이다. 조회로 슬롯을 확보하거나 Attempt를 시작할 수 없다.
+
+Manager는 HTTP 200, 단일 `Content-Type: application/json`과 UTF-8 본문을 요구한다. charset을 명시하면 UTF-8이어야 한다. 최대 16 KiB를 허용하고 초과 판별을 위해 한 바이트만 더 읽는다. 최상위 JSON 객체 한 개를 허용하며 여섯 필드의 정확한 이름·자료형과 위 조합을 검사한다. 누락, null, 대소문자 변형, 중첩 객체를 포함한 중복 키, 알 수 없는 사유, 잘못된 UTF-8, 뒤따르는 다른 값은 거절한다. 명시적 false와 0은 유효한 값이다. 새로운 필드는 무시하고 검증한 여섯 필드만 클라이언트에 전달한다.
+
+### Manager 응답
+
+**HTTP 200은 Workers 조회 요청을 처리했다는 의미다.** 현재 `workers`는 원소 한 개다. 아래는 상태를 확인한 경우와 응답 헤더를 받은 뒤 본문 기한이 만료된 경우다.
+
+```json
+{"workers":[{"reachable":true,"status":{"agent_instance_id":"agent-0123456789abcdef0123456789abcdef","executor_ready":false,"slots_total":1,"slots_available":1,"accepting":false,"reason":"NOT_READY"}}]}
+```
+
+```json
+{"workers":[{"reachable":true,"status":null,"error_code":"AGENT_TIMEOUT"}]}
+```
+
+`reachable`은 지정한 Agent에서 최종 HTTP 응답 헤더를 수신했는지 나타낸다. 검증 성공 시 `error_code`를 생략한다. 아래 오류에서는 모두 `status: null`을 사용하고 이전 상태나 슬롯 값을 채우지 않는다.
+
+| 관찰 결과 | reachable | error_code |
+| --- | --- | --- |
+| 연결·TLS 등 응답 헤더 수신 전 실패 | false | `AGENT_UNREACHABLE` |
+| 헤더 수신 전 기한 만료 | false | `AGENT_TIMEOUT` |
+| 헤더 수신 후 본문 기한 만료 | true | `AGENT_TIMEOUT` |
+| Agent가 401 또는 403 반환 | true | `AGENT_AUTH_FAILED` |
+| 그 외 200 이외의 응답, 리다이렉트 포함 | true | `AGENT_HTTP_ERROR` |
+| 응답 형식·필드 오류 또는 본문 읽기 실패 | true | `AGENT_INVALID_RESPONSE` |
+| 본문 16 KiB 초과 | true | `AGENT_RESPONSE_TOO_LARGE` |
+
+Manager가 `none`이고 Agent가 `bearer`이면 Agent의 401은 `AGENT_AUTH_FAILED`다. 반대 조합의 400은 `AGENT_HTTP_ERROR`다. 모두 Manager는 HTTP 200과 `reachable=true`, `status=null`을 반환하며 다른 방식으로 재시도하지 않는다.
+
+Manager는 하위 호출 실패 시 오류 코드와 헤더 수신 여부만 한 번 기록한다. 인증정보와 응답 원문을 로그에 남기지 않는다. 이 경로는 State Store를 열거나 상태를 변경하지 않는다. 통신 실패만으로 실행 실패나 유실을 판정하지 않는다.
+
 ## HTTP API와 메시지 구조
 
 | 경로 | 최소 요청 정보 | HTTP와 정형 `outcome` |
 | --- | --- | --- |
 | `GET /healthz` | 없음 | `200` 생존 확인 |
-| `GET /v1/status` | Agent 서비스 인증 | `200` 실제 인스턴스 ID, 실행기 준비, 슬롯 정보, 신규 접수 가능 여부·사유 |
+| `GET /v1/status` | 선택한 상태 조회 정책 | `200` 실제 인스턴스 ID, 실행기 준비, 슬롯 정보, 신규 접수 가능 여부·사유 |
 | `POST /v1/attempts` | 기대 인스턴스 ID, Job ID, Attempt ID, Generation, 고정 실행 입력 | `201 ACCEPTED`, `200 ALREADY_ACCEPTED`, `409 ATTEMPT_CONFLICT`, `409 INSTANCE_MISMATCH`, `409 BLOCKED_BEFORE_START`, `503` 일시 미접수, `422 REJECTED` |
 | `GET /v1/attempts/{attempt_id}` | 기대 인스턴스 ID, Job ID, Generation | `200 OBSERVED`, `200 BLOCKED_BEFORE_START`, `404 NOT_FOUND`, `409` 인스턴스·식별 충돌 |
 | `POST /v1/attempts/{attempt_id}/cancel` | 기대 인스턴스 ID, Job ID, Generation | `202 CANCEL_REQUESTED`, `200 BLOCKED_BEFORE_START` 또는 `ALREADY_TERMINAL`, `409` 인스턴스·식별 충돌, `503` 차단 기록을 확정할 수 없음 |
@@ -165,4 +255,4 @@ Job·Attempt 상태 집합, 허용 전이의 쌍, Job과 Attempt의 유효한 �
 
 - 저장소 구현과 장애 복구 수용 검증을 마친 뒤 영속 전송 승인과 실제 발송을 연결한다. [State Store 설계](state-store.md)
 - 배포 환경에서 권위 있는 퇴역 증거를 제공·확인하는 구체 절차, 기록 무결성 장애의 운영 복구, Agent 용량 상한·예약·계획 교체를 별도로 설계한다.
-- 상세 HTTP 스키마와 필드별 정규화 규칙, 배포 호환성, 요청·응답 크기와 조회 간격의 운영 한도는 후속 구현 명세에서 확정한다.
+- Attempt API의 상세 HTTP 스키마와 필드별 정규화 규칙, 배포 호환성, 요청·응답 크기와 조회 간격의 운영 한도는 후속 구현 명세에서 확정한다.

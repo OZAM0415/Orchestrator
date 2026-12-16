@@ -9,6 +9,7 @@ import (
 	"net"
 	"os"
 	"os/exec"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -25,6 +26,7 @@ func TestCLIExitCodes(t *testing.T) {
 	for _, tt := range []struct {
 		name           string
 		args           []string
+		env            []string
 		wantCode       int
 		wantDiagnostic string
 		wantUsage      bool
@@ -33,8 +35,35 @@ func TestCLIExitCodes(t *testing.T) {
 	}{
 		{name: "help", args: []string{"-h"}, wantUsage: true},
 		{
+			name: "help before environment validation", args: []string{"-h"}, wantUsage: true,
+			env: []string{"ORCHESTRATOR_MANAGER_TOKEN="},
+		},
+		{
+			name: "missing agent token", args: []string{"-auth=bearer", "-log-format=json", "-listen=malformed"},
+			env:      []string{"ORCHESTRATOR_MANAGER_TOKEN=secret-marker-manager"},
+			wantCode: 1, wantJSON: true, wantDiagnostic: "ORCHESTRATOR_AGENT_TOKEN",
+		},
+		{
+			name: "invalid agent timeout", args: []string{"-auth=bearer", "-log-format=json", "-listen=malformed"},
+			env: []string{
+				"ORCHESTRATOR_MANAGER_TOKEN=secret-marker-manager",
+				"ORCHESTRATOR_AGENT_TOKEN=secret-marker-agent",
+				"ORCHESTRATOR_AGENT_TIMEOUT=secret-marker-timeout",
+			},
+			wantCode: 1, wantJSON: true, wantDiagnostic: "ORCHESTRATOR_AGENT_TIMEOUT",
+		},
+		{
+			name: "reject insecure endpoint", args: []string{"-auth=bearer", "-log-format=json", "-listen=127.0.0.1:0"},
+			env: []string{
+				"ORCHESTRATOR_MANAGER_TOKEN=secret-marker-manager",
+				"ORCHESTRATOR_AGENT_TOKEN=secret-marker-agent",
+				"ORCHESTRATOR_AGENT_URL=http://secret-marker-agent.example",
+			},
+			wantCode: 1, wantJSON: true, wantDiagnostic: "ORCHESTRATOR_AGENT_URL",
+		},
+		{
 			name: "unknown flag", args: []string{"-unknown"}, wantCode: 2, wantUsage: true,
-			wantDiagnostic: "flag provided but not defined: -unknown",
+			wantDiagnostic: "invalid command-line arguments",
 		},
 		{
 			name: "invalid log option", args: []string{"-log-level=invalid", "-log-format=json"}, wantCode: 1,
@@ -42,7 +71,35 @@ func TestCLIExitCodes(t *testing.T) {
 		},
 		{
 			name: "invalid address", args: []string{"-listen=malformed", "-log-format=json"}, wantCode: 1,
-			wantJSON: true, wantDiagnostic: "missing port in address",
+			wantJSON: true, wantDiagnostic: "invalid listen address",
+		},
+		{
+			name: "token without method", env: []string{"ORCHESTRATOR_MANAGER_TOKEN=secret-marker"}, args: []string{"-log-format=json"},
+			wantCode: 1, wantDiagnostic: "explicit bearer", wantJSON: true,
+		},
+		{
+			name: "missing token file", args: []string{"-log-format=json", "-auth=bearer", "-agent-token-file=/missing/secret-marker"},
+			wantCode: 1, wantDiagnostic: "ORCHESTRATOR_AGENT_TOKEN_FILE", wantJSON: true,
+		},
+		{
+			name: "raw token flag", args: []string{"-manager-token=secret-marker"},
+			wantCode: 2, wantDiagnostic: "invalid command-line arguments", wantUsage: true,
+		},
+		{
+			name: "duplicate auth", args: []string{"-auth=none", "-auth=secret-marker"},
+			wantCode: 2, wantDiagnostic: "invalid command-line arguments", wantUsage: true,
+		},
+		{
+			name: "remote without mode", args: []string{"-agent-url=http://agent:8091", "-log-format=json"},
+			wantCode: 1, wantDiagnostic: "ORCHESTRATOR_AGENT_URL", wantJSON: true,
+		},
+		{
+			name: "swallowed credential flag", args: []string{"-log-format=json", "-listen=-manager-token=secret-marker"},
+			wantCode: 1, wantJSON: true, wantDiagnostic: "invalid listen address",
+		},
+		{
+			name: "missing listen value before token", args: []string{"-listen", "-manager-token=secret-marker"},
+			wantCode: 2, wantUsage: true, wantDiagnostic: "invalid command-line arguments",
 		},
 		{name: "occupied port", wantCode: 1, wantJSON: true, occupiedPort: true},
 	} {
@@ -62,11 +119,15 @@ func TestCLIExitCodes(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 			defer cancel()
 			child := exec.CommandContext(ctx, os.Args[0], append([]string{"-test.run=^TestCLIExitCodes$", "--"}, args...)...)
-			child.Env = append(os.Environ(), childEnv+"=1")
+			env := slices.DeleteFunc(os.Environ(), func(s string) bool { return strings.HasPrefix(s, "ORCHESTRATOR_") })
+			child.Env = append(append(env, childEnv+"=1"), tt.env...)
 			var stderr bytes.Buffer
 			child.Stderr = &stderr
 
 			err := child.Run()
+			if strings.Contains(stderr.String(), "secret-marker") {
+				t.Fatal("environment value leaked in Manager output")
+			}
 			if ctx.Err() != nil {
 				t.Fatalf("Manager subprocess exceeded its deadline: %v\n%s", ctx.Err(), &stderr)
 			}

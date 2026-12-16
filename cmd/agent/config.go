@@ -4,9 +4,10 @@ import (
 	"flag"
 	"fmt"
 	"io"
-	"net"
 	"time"
 
+	"github.com/OZAM0415/Orchestrator/cmd/internal/serviceconfig"
+	"github.com/OZAM0415/Orchestrator/internal/httpauth"
 	"github.com/OZAM0415/Orchestrator/internal/logging"
 )
 
@@ -16,6 +17,10 @@ type config struct {
 	ShutdownTimeout   time.Duration
 	LogLevel          string
 	LogFormat         string
+	auth, agentFile   serviceconfig.Option
+	inbound           httpauth.Inbound
+	authExplicit      bool
+	remoteListen      bool
 }
 
 func parseConfig(program string, args []string, output io.Writer) (config, error) {
@@ -27,34 +32,45 @@ func parseConfig(program string, args []string, output io.Writer) (config, error
 		LogFormat:         logging.DefaultFormat,
 	}
 	flags := flag.NewFlagSet(program, flag.ContinueOnError)
-	flags.SetOutput(output)
 	flags.StringVar(&cfg.ListenAddress, "listen", cfg.ListenAddress, "Agent HTTP listen address")
 	flags.StringVar(&cfg.LogLevel, "log-level", cfg.LogLevel, "Log level (debug, info, warn, error)")
 	flags.StringVar(&cfg.LogFormat, "log-format", cfg.LogFormat, "Log format (text, json)")
-	if err := flags.Parse(args); err != nil {
+	cfg.auth.Bind(flags, "auth", "HTTP authentication: none (default) or bearer")
+	cfg.agentFile.Bind(flags, "agent-token-file", "Absolute path to the Agent bearer token file")
+	if err := serviceconfig.Parse(flags, args, output); err != nil {
 		return config{}, err
 	}
 	return cfg, nil
 }
 
-func (cfg config) validate() error {
+func (cfg *config) loadEnvironment(lookup func(string) (string, bool)) error {
+	mode, explicit, err := serviceconfig.AuthMode(cfg.auth, lookup)
+	if err != nil {
+		return err
+	}
+	agentToken, err := serviceconfig.Token(mode, "ORCHESTRATOR_AGENT_TOKEN", cfg.agentFile, lookup)
+	if err != nil {
+		return err
+	}
+	in, err := httpauth.NewInbound(mode, agentToken)
+	if err != nil {
+		return err
+	}
+	cfg.inbound, cfg.authExplicit = in, explicit
+	return nil
+}
+
+func (cfg *config) validate() error {
 	if cfg.ReadHeaderTimeout <= 0 {
 		return fmt.Errorf("read header timeout must be positive, got %s", cfg.ReadHeaderTimeout)
 	}
 	if cfg.ShutdownTimeout <= 0 {
 		return fmt.Errorf("shutdown timeout must be positive, got %s", cfg.ShutdownTimeout)
 	}
-	if cfg.ListenAddress == "" {
-		// net.Listen accepts an empty TCP address as an unspecified host and port.
-		return nil
-	}
-
-	_, port, err := net.SplitHostPort(cfg.ListenAddress)
+	address, remote, err := serviceconfig.ListenAddress(cfg.ListenAddress, cfg.inbound.Mode(), cfg.authExplicit)
 	if err != nil {
-		return fmt.Errorf("invalid listen address %q: %w", cfg.ListenAddress, err)
+		return err
 	}
-	if _, err := net.LookupPort("tcp", port); err != nil {
-		return fmt.Errorf("invalid listen address %q: %w", cfg.ListenAddress, err)
-	}
+	cfg.ListenAddress, cfg.remoteListen = address, remote
 	return nil
 }

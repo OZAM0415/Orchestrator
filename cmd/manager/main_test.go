@@ -15,13 +15,37 @@ import (
 	"testing"
 	"time"
 
+	"github.com/OZAM0415/Orchestrator/internal/httpauth"
 	"github.com/OZAM0415/Orchestrator/internal/httpserver"
+	"github.com/OZAM0415/Orchestrator/internal/manager"
 )
+
+func healthRouter(t *testing.T) http.Handler {
+	t.Helper()
+	in, err := httpauth.NewInbound(httpauth.None, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, err := httpauth.NewOutbound(httpauth.None, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	client, err := manager.NewAgentClient("http://127.0.0.1:8091", time.Second, out, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(client.CloseIdleConnections)
+	handler, err := manager.NewHandler(in, client, slog.Default(), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return handler
+}
 
 func TestHealthz(t *testing.T) {
 	request := httptest.NewRequest(http.MethodGet, "/healthz", nil)
 	response := httptest.NewRecorder()
-	newHandler().ServeHTTP(response, request)
+	healthRouter(t).ServeHTTP(response, request)
 
 	if response.Code != http.StatusOK {
 		t.Fatalf("status = %d, want %d", response.Code, http.StatusOK)
@@ -44,7 +68,7 @@ func TestHealthz(t *testing.T) {
 func TestHealthzRejectsPost(t *testing.T) {
 	request := httptest.NewRequest(http.MethodPost, "/healthz", nil)
 	response := httptest.NewRecorder()
-	newHandler().ServeHTTP(response, request)
+	healthRouter(t).ServeHTTP(response, request)
 
 	if response.Code != http.StatusMethodNotAllowed {
 		t.Errorf("status = %d, want %d", response.Code, http.StatusMethodNotAllowed)
@@ -192,7 +216,7 @@ func TestServeReturnsListenerError(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	err := httpserver.Serve(ctx, logger, &http.Server{Handler: newHandler()}, listener, time.Second)
+	err := httpserver.Serve(ctx, logger, &http.Server{Handler: healthRouter(t)}, listener, time.Second)
 	if !errors.Is(err, net.ErrClosed) {
 		t.Fatalf("serve error = %v, want a closed listener error", err)
 	}
