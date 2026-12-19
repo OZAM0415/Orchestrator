@@ -1,7 +1,8 @@
 package httpserver
 
 import (
-	"io"
+	"errors"
+	"log/slog"
 	"net"
 	"net/http"
 	"strconv"
@@ -12,8 +13,14 @@ import (
 
 // StatusRoute applies the cache policy even when authentication fails.
 // Only local unauthenticated status routes require a loopback Host.
-func StatusRoute(in httpauth.Inbound, remoteListen bool, next http.Handler) (http.Handler, error) {
-	handler, err := in.Wrap(next)
+func StatusRoute(in httpauth.Inbound, remoteListen bool, next http.Handler, logger *slog.Logger) (http.Handler, error) {
+	if logger == nil {
+		return nil, errors.New("missing status route logger")
+	}
+	reject := func(w http.ResponseWriter, r *http.Request, status int, code, message string) {
+		RespondError(w, r, logger, status, code, message)
+	}
+	handler, err := in.Wrap(next, reject)
 	if err != nil {
 		return nil, err
 	}
@@ -21,9 +28,7 @@ func StatusRoute(in httpauth.Inbound, remoteListen bool, next http.Handler) (htt
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
 		if checkHost && !localAuthority(r.Host) {
-			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(http.StatusBadRequest)
-			_, _ = io.WriteString(w, `{"error":{"code":"INVALID_HOST","message":"Loopback host required"}}`+"\n")
+			reject(w, r, http.StatusBadRequest, "INVALID_HOST", "Loopback host required")
 			return
 		}
 		handler.ServeHTTP(w, r)

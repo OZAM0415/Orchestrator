@@ -1,6 +1,9 @@
 package httpserver
 
 import (
+	"bytes"
+	"errors"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -19,8 +22,11 @@ func TestLocalStatusHost(t *testing.T) {
 		calls++
 		w.WriteHeader(http.StatusNoContent)
 	})
-	if _, err := StatusRoute(httpauth.Inbound{}, false, next); err == nil {
+	if _, err := StatusRoute(httpauth.Inbound{}, false, next, slog.Default()); err == nil {
 		t.Fatal("zero policy accepted")
+	}
+	if _, err := StatusRoute(in, false, next, nil); err == nil {
+		t.Fatal("missing logger accepted")
 	}
 	for _, tt := range []struct {
 		host  string
@@ -34,7 +40,7 @@ func TestLocalStatusHost(t *testing.T) {
 	} {
 		t.Run(tt.host, func(t *testing.T) {
 			for _, remote := range []bool{false, true} {
-				h, err := StatusRoute(in, remote, next)
+				h, err := StatusRoute(in, remote, next, slog.Default())
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -56,5 +62,38 @@ func TestLocalStatusHost(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestRejectionWriteFailureNeverCallsNext(t *testing.T) {
+	for _, tt := range []struct {
+		mode                   httpauth.Mode
+		token, host, challenge string
+		status                 int
+	}{
+		{httpauth.None, "", "private-host", "", 400},
+		{httpauth.None, "", "localhost", "", 400},
+		{httpauth.Bearer, "secret", "localhost", "Bearer", 401},
+	} {
+		in, err := httpauth.NewInbound(tt.mode, tt.token)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var logs bytes.Buffer
+		next := http.HandlerFunc(func(http.ResponseWriter, *http.Request) { t.Fatal("reached protected handler") })
+		h, err := StatusRoute(in, false, next, slog.New(slog.NewJSONHandler(&logs, nil)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		r := httptest.NewRequest("GET", "http://"+tt.host+"/private-path", nil)
+		r.Header.Set("Authorization", "Bearer private-marker")
+		w := &responseProbe{headers: make(http.Header), err: errors.New("private-write")}
+		h.ServeHTTP(w, r)
+		if len(w.codes) != 1 || w.codes[0] != tt.status || len(w.bodies) != 1 ||
+			w.headers.Get("WWW-Authenticate") != tt.challenge || w.headers.Get("Cache-Control") != "no-store" ||
+			strings.Contains(logs.String(), "private-") || strings.Count(logs.String(), "\n") != 1 ||
+			!strings.Contains(logs.String(), "http.response.write_failed") {
+			t.Errorf("unexpected rejection: %v %v %s", w.codes, w.headers, &logs)
+		}
 	}
 }

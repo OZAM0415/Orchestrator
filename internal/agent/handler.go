@@ -1,9 +1,8 @@
 package agent
 
 import (
-	"encoding/json"
 	"errors"
-	"io"
+	"log/slog"
 	"net/http"
 
 	"github.com/OZAM0415/Orchestrator/internal/healthz"
@@ -12,27 +11,30 @@ import (
 )
 
 // NewHandler serves health checks and applies the inbound policy only to status.
-func NewHandler(in httpauth.Inbound, provider *StatusProvider, remoteListen bool) (http.Handler, error) {
-	if provider == nil {
-		return nil, errors.New("missing agent status provider")
+func NewHandler(in httpauth.Inbound, provider *StatusProvider, logger *slog.Logger, remoteListen bool) (http.Handler, error) {
+	if provider == nil || logger == nil {
+		return nil, errors.New("missing agent status provider or logger")
 	}
-	status, err := httpserver.StatusRoute(in, remoteListen, http.HandlerFunc(provider.serveStatus))
+	statusLog := logger.With("route", "/v1/status")
+	status, err := httpserver.StatusRoute(in, remoteListen, provider.serveStatus(statusLog), statusLog)
 	if err != nil {
 		return nil, err
 	}
 	mux := http.NewServeMux()
-	mux.HandleFunc("GET /healthz", healthz.Handler)
+	mux.HandleFunc("GET /healthz", healthz.NewHandler(logger))
 	mux.Handle("GET /v1/status", status)
 	return mux, nil
 }
 
-func (p *StatusProvider) serveStatus(w http.ResponseWriter, _ *http.Request) {
-	w.Header().Set("Content-Type", "application/json")
-	status, err := p.Status()
-	if err != nil {
-		w.WriteHeader(http.StatusInternalServerError)
-		_, _ = io.WriteString(w, `{"error":{"code":"INTERNAL_ERROR","message":"Status unavailable"}}`+"\n")
-		return
+func (p *StatusProvider) serveStatus(logger *slog.Logger) http.HandlerFunc {
+	const unavailable = "Status unavailable"
+	return func(w http.ResponseWriter, r *http.Request) {
+		status, err := p.Status()
+		if err != nil {
+			logger.Error("Agent status unavailable", "event", "status.failed")
+			httpserver.RespondError(w, r, logger, http.StatusInternalServerError, "INTERNAL_ERROR", unavailable)
+			return
+		}
+		httpserver.RespondStatus(w, r, logger, status, unavailable)
 	}
-	_ = json.NewEncoder(w).Encode(status)
 }

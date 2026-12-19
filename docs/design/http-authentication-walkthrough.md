@@ -131,16 +131,16 @@ Manager 키로 앞의 마지막 요청을 다시 보낸다. HTTP 200 응답에�
 ### 정상 요청 한 건 추적
 
 1. [Manager NewHandler](../../internal/manager/handler.go)가 만든 `http.ServeMux`는 메서드와 경로로 Handler를 고른다. `http.Handler`는 `ServeHTTP` 메서드를 요구하며 `http.HandlerFunc`는 일반 함수를 이 인터페이스에 맞춘다.
-2. [StatusRoute](../../internal/httpserver/status.go)와 `Inbound.Wrap`이 실제 처리기를 감싼다. 이런 함수를 미들웨어라고 한다. 캐시 금지와 Host 검사 후 [requireBearer](../../internal/httpauth/bearer.go)가 헤더를 확인하고 성공하면 다음 처리기를 호출한다. 실패 시 HTTP 응답을 쓰고 바로 반환한다.
+2. [StatusRoute](../../internal/httpserver/status.go)와 `Inbound.Wrap`이 실제 처리기를 감싼다. 이런 함수를 미들웨어라고 한다. 캐시 금지와 Host 검사 후 Bearer 방식에서는 [requireBearer](../../internal/httpauth/bearer.go)가 헤더를 확인하고 성공하면 다음 처리기를 호출한다. 거절하면 `WWW-Authenticate`를 설정하고 기동 시 전달받은 `RejectFunc`를 호출한다. [RespondError](../../internal/httpserver/response.go)가 응답을 쓰는 동안 문제가 생겨도 업무 처리기로 넘어가지 않는다.
 3. `workersHandler`는 `StatusClient`의 `Status(context.Context)` 한 메서드만 사용한다. `*AgentClient`는 별도 선언 없이 이 메서드로 인터페이스를 만족한다. 단위 테스트에서는 작은 대역을, 연동 테스트에서는 실제 Client를 연결한다.
 4. `(*AgentClient).Status`는 `r.Context()`에서 `context.WithTimeout`으로 기한을 파생한다. 상위 요청이 먼저 취소되면 하위 요청도 취소된다. `defer cancel()`과 `defer resp.Body.Close()`는 조기 반환 시에도 타이머와 응답 자원을 정리한다. 요청과 헤더는 호출마다 새로 만든다.
 5. `Outbound.Apply`가 Agent 전용 헤더를 적용하고 `RoundTrip`이 전송한다. 전송 객체는 여러 요청이 공유한다. 이 프로젝트는 유휴 연결의 예기치 않은 데이터가 표준 로그에 남는 것을 막기 위해 `DisableKeepAlives`를 켠다. 전송 객체를 재사용해도 TCP 연결은 요청마다 닫힌다.
-6. [Agent의 serveStatus](../../internal/agent/handler.go)는 인증을 통과한 뒤 `StatusProvider.Status`로 상태를 읽고 `json.NewEncoder`로 응답한다. 동시 요청마다 상태를 계산하며 슬롯을 예약하지 않는다. 향후 `AvailabilitySource.Snapshot` 구현은 동시 호출에 안전해야 한다.
+6. [Agent의 serveStatus](../../internal/agent/handler.go)는 인증을 통과한 뒤 `StatusProvider.Status`로 상태를 읽고 `RespondStatus`를 호출한다. [WriteJSON](../../internal/httpresponse/response.go)은 `json.Marshal`로 본문을 완성한 다음 헤더와 본문을 쓴다. 동시 요청마다 상태를 계산하며 슬롯을 예약하지 않는다. 향후 `AvailabilitySource.Snapshot` 구현은 동시 호출에 안전해야 한다.
 7. Manager는 응답을 16 KiB보다 한 바이트 더 읽을 수 있도록 제한해 초과를 구분한다. [agentapi.DecodeStatus](../../internal/agentapi/status.go)가 JSON을 검사해 타입으로 복원하고 Manager가 검증한 상태만 다시 직렬화한다.
 
 ### 오류 요청 한 건 추적
 
-위 실습에서 송신용 Agent 키만 바꾼 경우 Manager의 수신 인증은 성공한다. Agent는 헤더 검증에서 401을 반환하며 실행기 상태를 읽지 않는다. Manager는 이미 응답 헤더를 받았으므로 `reachable=true`다. `AgentClient.Status`가 `*AgentError`를 반환하면 `workersHandler`는 `errors.As`로 해당 오류를 구분하고 코드와 연결 여부만 한 번 기록한다. Agent 본문이나 비밀은 전달하지 않는다.
+위 실습에서 송신용 Agent 키만 바꾼 경우 Manager의 수신 인증은 성공한다. Agent는 헤더 검증에서 401을 반환하며 실행기 상태를 읽지 않는다. Manager는 이미 응답 헤더를 받았으므로 `reachable=true`다. `AgentClient.Status`가 `*AgentError`를 반환하면 `workersHandler`는 [asAgentError](../../internal/manager/errors.go)로 단일 오류 체인과 코드·헤더 수신 여부 조합을 검사한다. 검증된 `AGENT_AUTH_FAILED`와 `reachable=true`를 한 번 기록하고 Worker 오류를 HTTP 200에 담는다. Agent 본문이나 비밀은 전달하지 않는다.
 
 기한 만료와 네트워크 오류에는 `Unwrap`으로 원인을 보존해 `errors.Is`와 `errors.As`가 검사할 수 있다. 송신 정책을 적용할 수 없는 내부 오류는 요청을 전송하기 전에 종료하고 Manager 500으로 처리한다. 호출자가 이미 취소한 요청은 응답을 새로 작성하지 않는다.
 

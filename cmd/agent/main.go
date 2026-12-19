@@ -55,7 +55,7 @@ func run(cfg config, logger *slog.Logger) error {
 	if err != nil {
 		return err
 	}
-	handler, err := agent.NewHandler(cfg.inbound, provider, cfg.remoteListen)
+	handler, err := agent.NewHandler(cfg.inbound, provider, logger, cfg.remoteListen)
 	if err != nil {
 		return fmt.Errorf("configure Agent routes: %w", err)
 	}

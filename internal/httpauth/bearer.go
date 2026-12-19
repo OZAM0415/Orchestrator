@@ -3,7 +3,6 @@ package httpauth
 import (
 	"crypto/sha256"
 	"crypto/subtle"
-	"io"
 	"net/http"
 	"regexp"
 	"strings"
@@ -16,7 +15,7 @@ func ValidBearerToken(token string) bool {
 	return bearerToken.MatchString(token)
 }
 
-func (p Inbound) requireBearer(next http.Handler) http.Handler {
+func (p Inbound) requireBearer(next http.Handler, reject RejectFunc) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		header, _ := authorization(r.Header)
 		scheme, value, ok := strings.Cut(header, " ")
@@ -27,9 +26,7 @@ func (p Inbound) requireBearer(next http.Handler) http.Handler {
 				return
 			}
 		}
-		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("WWW-Authenticate", "Bearer")
-		w.WriteHeader(http.StatusUnauthorized)
-		_, _ = io.WriteString(w, `{"error":{"code":"UNAUTHORIZED","message":"Authentication required"}}`+"\n")
+		reject(w, r, http.StatusUnauthorized, "UNAUTHORIZED", "Authentication required")
 	})
 }

@@ -14,6 +14,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"github.com/OZAM0415/Orchestrator/internal/agentapi"
@@ -209,10 +210,46 @@ func TestClientValidatesAndClosesResponse(t *testing.T) {
 	}
 }
 
+func TestAgentClientRejectsAmbiguousOrIncompleteResponse(t *testing.T) {
+	for _, tt := range []struct {
+		name         string
+		contentTypes []string
+		readErr      error
+	}{
+		{"duplicate Content-Type", []string{"application/json", "application/json"}, nil},
+		{"truncated body", []string{"application/json"}, io.ErrUnexpectedEOF},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			client, err := NewAgentClient("http://127.0.0.1:8091", time.Second, clientBearer(t), true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			// Even a complete JSON object cannot make an incomplete HTTP body valid.
+			var reader io.Reader = strings.NewReader(statusJSON)
+			if tt.readErr != nil {
+				reader = io.MultiReader(reader, iotest.ErrReader(tt.readErr))
+			}
+			body := &trackingBody{Reader: reader}
+			client.transport = roundTripFunc(func(*http.Request) (*http.Response, error) {
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": tt.contentTypes},
+					Body:       body,
+				}, nil
+			})
+			got, err := client.Status(t.Context())
+			checkClientFailure(t, got, err, "AGENT_INVALID_RESPONSE", true)
+			if !body.closed || (tt.readErr != nil && !errors.Is(err, tt.readErr)) {
+				t.Error("response body left open or read error lost")
+			}
+		})
+	}
+}
+
 func checkClientFailure(t *testing.T, status agentapi.Status, err error, code WorkerErrorCode, reachable bool) {
 	t.Helper()
 	var detail *AgentError
-	if status != (agentapi.Status{}) || !errors.As(err, &detail) || detail.Code != code || detail.Reachable != reachable {
+	if status != (agentapi.Status{}) || !errors.As(err, &detail) || detail == nil || detail.Code != code || detail.Reachable != reachable {
 		t.Fatalf("got status %+v, err %v; want %s reachable=%t", status, err, code, reachable)
 	}
 	if strings.Contains(err.Error(), "secret-marker") {

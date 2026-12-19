@@ -12,5 +12,6 @@
 | [0006](0006-attempt-dispatch-and-recovery.md) | Attempt 전송 불확실성과 장애 복구 | 채택 |
 | [0007](0007-state-store-durability.md) | State Store의 단일 소유권과 내구성 확정 | 채택 |
 | [0008](0008-status-http-authentication.md) | 상태 조회 API의 인증 방식과 노출 범위 | 채택 |
+| [0009](0009-error-contracts-and-http-responses.md) | 모듈별 오류 계약과 HTTP 응답 작성 | 채택 |
 
 새 결정에는 다음 네 자리 번호를 부여한다. 오탈자와 설명 보완은 같은 문서에서 Git 이력으로 관리한다. 이미 채택한 동작을 바꿀 때는 새 ADR을 작성하고, 이전 ADR의 상태를 **대체됨**으로 바꾼다. 두 문서에 서로의 링크를 남기고 이 목록도 갱신한다.
