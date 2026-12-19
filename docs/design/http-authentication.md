@@ -52,6 +52,8 @@ flowchart TD
     M --> SR["httpserver.StatusRoute"]
     A --> SR
     SR -->|수신 정책| H
+    SR -->|거절 응답 작성| R["internal/httpresponse"]
+    R --> L["Go 표준 라이브러리"]
     C -->|송신 정책| H
     M -->|StatusClient| C
     C -->|HTTP| A
@@ -59,7 +61,7 @@ flowchart TD
     A --> P["agent.StatusProvider"]
     P --> S
     S --> D["domain.AgentInstanceID"]
-    H --> L["Go 표준 라이브러리"]
+    H --> L
 ```
 
 그림의 HTTP 화살표는 프로세스 간 호출이다. 운영 Go 코드에서 Manager가 Agent 구현을 import하지 않는다. 두 `cmd`는 기존 `httpserver.Serve` 및 `logging`을 계속 사용한다. `httpauth`에는 서비스·Core Domain·Store 의존성, 환경변수 조회, 사용자 인가 로직을 두지 않는다.
@@ -81,13 +83,15 @@ func ParseMode(value string) (Mode, error)
 func NewInbound(mode Mode, token string) (Inbound, error)
 func NewOutbound(mode Mode, token string) (Outbound, error)
 func (p Inbound) Mode() Mode
-func (p Inbound) Wrap(next http.Handler) (http.Handler, error)
+type RejectFunc func(w http.ResponseWriter, r *http.Request, status int, code, message string)
+func (p Inbound) Wrap(next http.Handler, reject RejectFunc) (http.Handler, error)
 func (p Outbound) Mode() Mode
 func (p Outbound) Apply(req *http.Request) error
 ```
 
 - `Inbound`와 `Outbound`는 비공개 필드로 구성한 불변 값이다. 생성 함수는 지원 방식과 자격 조합을 검사하고 정적 `switch`로 각 동작을 선택한다. `None`은 유효한 명시적 값이다. 빈 `Mode`, 영값 정책, 누락된 의존성은 오류다. 영값으로 라우트 보호를 생략할 수 없다.
-- `Inbound`는 현재 Bearer 검증에 필요한 고정 길이 해시만 보관한다. `Wrap`은 하나의 `http.Handler`를 받아 해당 경로에만 인증 검사를 적용한다. `Outbound`는 송신에 필요한 Agent용 자격만 보관한다. `Apply`가 호출마다 새로 만든 요청의 헤더를 구성한다. 입력 검증 실패 시 전송하지 않는다.
+- `Inbound`는 현재 Bearer 검증에 필요한 고정 길이 해시만 보관한다. `Wrap`은 업무 처리기와 거절 응답 함수를 모두 요구한다. [StatusRoute](../../internal/httpserver/status.go)가 `RejectFunc`를 전달한다. 거절 시 인증 모듈은 필요한 챌린지를 설정하고 지정한 공개 값으로 함수를 한 번 호출한다. 응답 쓰기 실패와 관계없이 다음 처리기를 호출하지 않는다. [응답 작성과 로그](error-handling.md#http-응답-작성-경계)는 HTTP 경계가 맡는다.
+- `Outbound`는 송신에 필요한 Agent용 자격만 보관한다. `Apply`가 호출마다 새로 만든 요청의 헤더를 구성한다. 입력 검증 실패 시 전송하지 않는다.
 - `Mode()`는 주소 정책이 실제 사용할 인증 방식과 일치하게 한다. 별도의 `authEnabled` 플래그를 두지 않는다. 생성 직후 검증하고 `NewAgentClient`는 유효하지 않은 정책을 생성 시점에 다시 거절한다.
 - 기존 `http.Handler`, `http.RoundTripper`, `manager.StatusClient`와 `agent.AvailabilitySource`로 필요한 교체 지점이 충분하다. 수신·송신을 모두 구현해야 하는 공통 Provider 인터페이스, 런타임 등록소, 외부 인증 서버는 두지 않는다. 새 인증 방식이 들어오면 먼저 패키지 내부의 작은 함수로 동작을 분리한다.
 
@@ -98,7 +102,7 @@ func NewAgentClient(origin string, timeout time.Duration, out httpauth.Outbound,
     authExplicit bool) (*AgentClient, error)
 
 // internal/agent
-func NewHandler(in httpauth.Inbound, provider *StatusProvider, remoteListen bool) (http.Handler, error)
+func NewHandler(in httpauth.Inbound, provider *StatusProvider, logger *slog.Logger, remoteListen bool) (http.Handler, error)
 ```
 
 기동 시 핸들러 구성 오류를 반환하게 바꾸면 의존성이 빠진 상태로 포트를 열지 않아도 된다. nil 공급자는 구성 오류로 분리하고, 생성된 공급자가 잘못된 가용량을 보고하면 기존의 안전한 500 응답을 유지한다. [NewStatusProvider(nil)](../../internal/agent/status.go)은 실행기 미연결을 표현하는 유효한 공급자를 생성하며 조회 결과는 `NOT_READY`다. `StatusClient`에 타입이 있는 nil 포인터를 전달하지 않도록 기동부에서 구체 생성자 결과를 먼저 확인한다. `StatusProvider`와 `AgentClient`의 수명은 프로세스 단위이며 요청별로 새 토큰이나 새 ID를 만들지 않는다.

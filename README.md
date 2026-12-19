@@ -95,6 +95,8 @@ go run ./cmd/manager -log-level debug -log-format json
 
 `component` 값은 서비스에 따라 `manager` 또는 `agent`다. `msg`는 사람이 읽는 메시지이고, `event`는 `server.started`나 `server.shutdown.completed`처럼 생명주기 상태를 식별하는 값이다. `warn` 또는 `error`에서는 INFO 레벨의 시작과 정상 종료 로그가 필터링되므로 기동 여부는 `/healthz`로 확인한다.
 
+상태 조회 실패를 조사할 때는 [오류 계약과 로그 이벤트](docs/design/error-handling.md#취소와-로그)에서 하위 호출 실패, 내부 처리 오류, 응답 전송 실패를 구분한다. [ADR 0009](docs/adr/0009-error-contracts-and-http-responses.md)에 분류와 응답 작성의 책임을 기록했다.
+
 ## 시스템 구성
 
 아래 구조와 Job 실행 흐름은 첫 릴리스 목표다. 현재 상태 조회는 State Store를 열거나 원격 실행을 시작하지 않는다.

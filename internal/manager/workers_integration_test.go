@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -42,7 +43,7 @@ func integrationAgent(t *testing.T, mode httpauth.Mode, provider *agent.StatusPr
 	if mode == httpauth.Bearer {
 		token = agentToken
 	}
-	handler, err := agent.NewHandler(integrationInbound(t, mode, token), provider, remote)
+	handler, err := agent.NewHandler(integrationInbound(t, mode, token), provider, slog.New(slog.DiscardHandler), remote)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -108,8 +109,27 @@ func integrationRequest(t *testing.T, srv *httptest.Server, method, path, token,
 	if method == "HEAD" && len(body) != 0 {
 		t.Fatalf("HEAD %s returned %d body bytes", path, len(body))
 	}
-	if path != "/healthz" && (method == "GET" || method == "HEAD") && resp.Header.Get("Cache-Control") != "no-store" {
-		t.Errorf("missing no-store for %s %s (%d)", method, path, want)
+	var cache, challenge []string
+	if want == http.StatusMethodNotAllowed {
+		if resp.Header.Get("Allow") != "GET, HEAD" {
+			t.Errorf("unexpected Allow for %s %s", method, path)
+		}
+	} else {
+		if !slices.Equal(resp.Header.Values("Content-Type"), []string{"application/json"}) {
+			t.Errorf("expected one JSON Content-Type for %s %s (%d)", method, path, want)
+		}
+		if path != "/healthz" {
+			cache = []string{"no-store"}
+		} else if method == "GET" && string(body) != `{"status":"ok"}`+"\n" {
+			t.Error("unexpected health response")
+		}
+		if want == http.StatusUnauthorized {
+			challenge = []string{"Bearer"}
+		}
+	}
+	if !slices.Equal(resp.Header.Values("Cache-Control"), cache) ||
+		!slices.Equal(resp.Header.Values("WWW-Authenticate"), challenge) {
+		t.Errorf("unexpected cache policy or authentication challenge for %s %s (%d)", method, path, want)
 	}
 	return body
 }
@@ -236,11 +256,23 @@ func TestUnauthenticatedStatusHost(t *testing.T) {
 			} {
 				before := reads.Load()
 				integrationRequest(t, api.server, "GET", "/healthz", "", api.host, http.StatusOK)
+				integrationRequest(t, api.server, "HEAD", "/healthz", agentToken, api.host, http.StatusOK)
 				request(t, api.server, "POST", api.path, "", http.StatusMethodNotAllowed)
-				integrationCheckCode(t, request(t, api.server, "GET", api.path, agentToken, http.StatusBadRequest), "UNEXPECTED_AUTHORIZATION")
+				rejected := request(t, api.server, "GET", api.path, agentToken, http.StatusBadRequest)
+				integrationCheckCode(t, rejected, "UNEXPECTED_AUTHORIZATION")
+				if string(rejected) != `{"error":{"code":"UNEXPECTED_AUTHORIZATION","message":"Unexpected authorization header"}}`+"\n" {
+					t.Errorf("unexpected authorization rejection for %s", api.path)
+				}
+				request(t, api.server, "HEAD", api.path, agentToken, http.StatusBadRequest)
 				if !tt.remote {
 					body := integrationRequest(t, api.server, "GET", api.path, "", api.host, http.StatusBadRequest)
 					integrationCheckCode(t, body, "INVALID_HOST")
+					// Host rejection takes precedence over unexpected credentials.
+					body = integrationRequest(t, api.server, "GET", api.path, agentToken, api.host, http.StatusBadRequest)
+					if string(body) != `{"error":{"code":"INVALID_HOST","message":"Loopback host required"}}`+"\n" {
+						t.Errorf("wrong rejection for %s with invalid Host and Authorization", api.path)
+					}
+					integrationRequest(t, api.server, "HEAD", api.path, agentToken, api.host, http.StatusBadRequest)
 					api.host = "localhost:8080"
 				}
 				if reads.Load() != before {
@@ -253,6 +285,68 @@ func TestUnauthenticatedStatusHost(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+type failedStatusClient struct{ calls atomic.Int32 }
+
+func (c *failedStatusClient) Status(context.Context) (agentapi.Status, error) {
+	c.calls.Add(1)
+	return agentapi.Status{}, errors.New("private-local-failure")
+}
+
+func TestStatusFailureResponses(t *testing.T) {
+	var reads atomic.Int32
+	provider, err := agent.NewStatusProvider(availabilityFunc(func() agent.Availability {
+		reads.Add(1)
+		return agent.Availability{SlotsAvailable: 2}
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	upstream := httptest.NewServer(integrationAgent(t, httpauth.Bearer, provider, false))
+	t.Cleanup(upstream.Close)
+	client := &failedStatusClient{}
+	handler, err := manager.NewHandler(integrationInbound(t, httpauth.Bearer, managerToken), client, slog.New(slog.DiscardHandler), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	local := httptest.NewServer(handler)
+	t.Cleanup(local.Close)
+	for _, api := range []struct {
+		server            *httptest.Server
+		path, token, want string
+		calls             *atomic.Int32
+	}{
+		{upstream, "/v1/status", agentToken, `{"error":{"code":"INTERNAL_ERROR","message":"Status unavailable"}}`, &reads},
+		{local, "/v1/workers", managerToken, `{"error":{"code":"INTERNAL_ERROR","message":"Workers unavailable"}}`, &client.calls},
+	} {
+		for _, method := range []string{"GET", "HEAD"} {
+			request(t, api.server, method, "/healthz", "", http.StatusOK)
+			body := request(t, api.server, method, api.path, "", http.StatusUnauthorized)
+			if method == "GET" && string(body) != `{"error":{"code":"UNAUTHORIZED","message":"Authentication required"}}`+"\n" {
+				t.Errorf("unexpected 401 body for %s", api.path)
+			}
+		}
+		if api.calls.Load() != 0 {
+			t.Fatalf("health or authentication failure reached %s status source", api.path)
+		}
+		body := request(t, api.server, "GET", api.path, api.token, http.StatusInternalServerError)
+		if string(body) != api.want+"\n" {
+			t.Errorf("unexpected 500 body for %s", api.path)
+		}
+		request(t, api.server, "HEAD", api.path, api.token, http.StatusInternalServerError)
+		if api.calls.Load() != 2 {
+			t.Fatalf("expected one call per authorized GET and HEAD for %s", api.path)
+		}
+	}
+
+	// The same Agent failure is a worker observation on the Manager side.
+	srv := integrationManager(t, upstream.URL, httpauth.Bearer, agentToken, false)
+	before := reads.Load()
+	body := request(t, srv, "GET", "/v1/workers", managerToken, http.StatusOK)
+	if string(body) != `{"workers":[{"reachable":true,"status":null,"error_code":"AGENT_HTTP_ERROR"}]}`+"\n" || reads.Load() != before+1 {
+		t.Error("expected a single Agent call and a reachable worker HTTP error")
 	}
 }
 

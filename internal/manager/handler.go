@@ -2,9 +2,7 @@ package manager
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
-	"io"
 	"log/slog"
 	"net/http"
 
@@ -15,6 +13,8 @@ import (
 )
 
 // StatusClient queries the configured Agent without reserving capacity.
+// A single valid AgentError reports an unavailable worker. Other errors
+// indicate an internal failure unless the caller canceled this query.
 type StatusClient interface {
 	Status(context.Context) (agentapi.Status, error)
 }
@@ -34,35 +34,53 @@ func NewHandler(in httpauth.Inbound, client StatusClient, logger *slog.Logger, r
 	if client == nil || logger == nil {
 		return nil, errors.New("missing workers client or logger")
 	}
-	workers, err := httpserver.StatusRoute(in, remoteListen, workersHandler(client, logger))
+	workersLog := logger.With("route", "/v1/workers")
+	workers, err := httpserver.StatusRoute(in, remoteListen, workersHandler(client, workersLog), workersLog)
 	if err != nil {
 		return nil, err
 	}
 	mux := http.NewServeMux()
-	mux.HandleFunc("GET /healthz", healthz.Handler)
+	mux.HandleFunc("GET /healthz", healthz.NewHandler(logger))
 	mux.Handle("GET /v1/workers", workers)
 	return mux, nil
 }
 
 func workersHandler(client StatusClient, logger *slog.Logger) http.HandlerFunc {
+	const unavailable = "Workers unavailable"
 	return func(w http.ResponseWriter, r *http.Request) {
 		status, err := client.Status(r.Context())
-		if r.Context().Err() != nil {
-			return
-		}
-		w.Header().Set("Content-Type", "application/json")
 		result := worker{Reachable: true, Status: &status}
 		if err != nil {
-			var failure *AgentError
-			if !errors.As(err, &failure) {
+			if callerCanceled(r.Context(), err) {
+				return
+			}
+			failure, ok := asAgentError(err)
+			if !ok {
 				logger.Error("Workers query failed", "event", "workers.failed")
-				w.WriteHeader(http.StatusInternalServerError)
-				_, _ = io.WriteString(w, `{"error":{"code":"INTERNAL_ERROR","message":"Workers unavailable"}}`+"\n")
+				httpserver.RespondError(w, r, logger, http.StatusInternalServerError, "INTERNAL_ERROR", unavailable)
 				return
 			}
 			logger.Warn("Agent status unavailable", "event", "agent.status.failed", "code", failure.Code, "reachable", failure.Reachable)
 			result = worker{Reachable: failure.Reachable, ErrorCode: failure.Code}
 		}
-		_ = json.NewEncoder(w).Encode(workersResponse{Workers: []worker{result}})
+		httpserver.RespondStatus(w, r, logger, workersResponse{Workers: []worker{result}}, unavailable)
 	}
+}
+
+// Only suppress a single chain ending in the caller's own cancellation.
+// A joined failure or an invalid worker classification still needs diagnosis.
+func callerCanceled(ctx context.Context, err error) bool {
+	canceled := ctx.Err()
+	if canceled == nil {
+		return false
+	}
+	for ; err != nil; err = unwrapStatusError(err) {
+		if err == canceled {
+			return true
+		}
+		if failure, ok := err.(*AgentError); ok && !failure.valid() {
+			return false
+		}
+	}
+	return false
 }

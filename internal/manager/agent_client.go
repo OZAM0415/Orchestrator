@@ -20,28 +20,6 @@ import (
 
 const maxStatusBytes = 16 << 10
 
-type WorkerErrorCode string
-
-const (
-	agentUnreachable      WorkerErrorCode = "AGENT_UNREACHABLE"
-	agentTimeout          WorkerErrorCode = "AGENT_TIMEOUT"
-	agentAuthFailed       WorkerErrorCode = "AGENT_AUTH_FAILED"
-	agentHTTPError        WorkerErrorCode = "AGENT_HTTP_ERROR"
-	agentInvalidResponse  WorkerErrorCode = "AGENT_INVALID_RESPONSE"
-	agentResponseTooLarge WorkerErrorCode = "AGENT_RESPONSE_TOO_LARGE"
-)
-
-// AgentError keeps the cause available to errors.Is/As without exposing
-// upstream data in the worker response or logs.
-type AgentError struct {
-	Code      WorkerErrorCode
-	Reachable bool
-	cause     error
-}
-
-func (e *AgentError) Error() string { return string(e.Code) }
-func (e *AgentError) Unwrap() error { return e.cause }
-
 // AgentClient shares a direct transport across requests to a fixed origin.
 type AgentClient struct {
 	transport http.RoundTripper

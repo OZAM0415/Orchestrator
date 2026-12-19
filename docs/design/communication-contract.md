@@ -123,7 +123,16 @@ Cache-Control: no-cache
 | `none` | 루프백 수신에서 외부 Host는 400 `INVALID_HOST`. Authorization 헤더가 있으면 빈 값·중복도 400 `UNEXPECTED_AUTHORIZATION` | Authorization 생략 |
 | `bearer` | `Authorization: Bearer <해당 서비스 토큰>` 한 개. 누락·중복·불일치 시 401 `UNAUTHORIZED`와 `WWW-Authenticate: Bearer` | Agent 전용 Bearer 토큰 |
 
-수신 거절은 하위 호출보다 앞선다. Manager는 호출자의 자격·쿠키를 전달하지 않는다. 오류 본문은 `{"error":{"code":"UNAUTHORIZED","message":"Authentication required"}}` 형식이다. 서비스 내부 처리 실패는 500 `INTERNAL_ERROR`다. HEAD에는 GET과 같은 정책을 적용하고 서버가 본문을 생략한다. 다른 메서드는 405다.
+수신 거절은 하위 호출보다 앞선다. Manager는 호출자의 자격·쿠키를 전달하지 않는다. 상태 경로의 JSON 응답은 `Content-Type: application/json`을 사용한다. 오류 본문은 `{"error":{"code":"UNAUTHORIZED","message":"Authentication required"}}` 형식이다. HEAD에는 GET과 같은 정책을 적용하고 서버가 본문을 생략한다. 다른 메서드는 `ServeMux`가 405로 처리한다.
+
+| HTTP 상태 | code | message |
+| --- | --- | --- |
+| 400 | `INVALID_HOST` | `Loopback host required` |
+| 400 | `UNEXPECTED_AUTHORIZATION` | `Unexpected authorization header` |
+| 401 | `UNAUTHORIZED` | `Authentication required` |
+| 500 | `INTERNAL_ERROR` | Manager는 `Workers unavailable`, Agent는 `Status unavailable` |
+
+루프백 `none`의 Host 거절이 Authorization 검사보다 앞선다. 서비스 내부 처리 실패와 응답 시작 전의 직렬화 실패에는 해당 경로의 500을 사용한다. 전송이 시작된 뒤 실패하면 본문이 불완전할 수 있다. 수신자는 이 경우 상태를 확인한 것으로 처리할 수 없다. [응답 작성 경계](error-handling.md#http-응답-작성-경계)를 따른다.
 
 두 방식의 상태 GET·HEAD 응답은 `Cache-Control: no-store`를 사용한다. Manager는 요청마다 한 번 조회하며 백그라운드 조회, 캐시, 애플리케이션 재시도, 리다이렉트 추적 및 환경 프록시를 사용하지 않는다. 상위 요청 취소를 전달하고 기본 2초 기한을 적용한다. TCP 연결과 TLS 협상에도 각각 같은 상한을 둔다. 클라이언트와 전송 객체는 공유하되, 유휴 연결로 유입된 비정상 데이터가 표준 로그에 노출되지 않도록 조회마다 HTTP/1.1 연결을 닫는다.
 
@@ -182,7 +191,9 @@ Manager는 HTTP 200, 단일 `Content-Type: application/json`과 UTF-8 본문을 
 
 Manager가 `none`이고 Agent가 `bearer`이면 Agent의 401은 `AGENT_AUTH_FAILED`다. 반대 조합의 400은 `AGENT_HTTP_ERROR`다. 모두 Manager는 HTTP 200과 `reachable=true`, `status=null`을 반환하며 다른 방식으로 재시도하지 않는다.
 
-Manager는 하위 호출 실패 시 오류 코드와 헤더 수신 여부만 한 번 기록한다. 인증정보와 응답 원문을 로그에 남기지 않는다. 이 경로는 State Store를 열거나 상태를 변경하지 않는다. 통신 실패만으로 실행 실패나 유실을 판정하지 않는다.
+Agent의 500도 Manager가 관찰한 `AGENT_HTTP_ERROR`다. Manager 내부에서 위 표의 코드와 `reachable` 조합을 확정할 수 없으면 Manager 자체의 500 `INTERNAL_ERROR`로 처리한다. 검증되지 않은 코드나 내부 오류 문구는 전달하지 않는다.
+
+Manager는 하위 호출 실패 시 검증된 오류 코드와 헤더 수신 여부를 한 번 기록한다. [호출자 취소와 별개 실패](error-handling.md#취소와-로그)를 구분한다. 인증정보와 응답 원문을 로그에 남기지 않는다. 이 경로는 State Store를 열거나 상태를 변경하지 않는다. 통신 실패만으로 실행 실패나 유실을 판정하지 않는다.
 
 ## HTTP API와 메시지 구조
 

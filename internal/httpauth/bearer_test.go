@@ -31,10 +31,11 @@ func TestRequireBearer(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			var rejected rejection
 			handler, err := policy.Wrap(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				called++
 				w.WriteHeader(http.StatusNoContent)
-			}))
+			}), rejected.record)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -42,21 +43,18 @@ func TestRequireBearer(t *testing.T) {
 			for _, value := range tt.headers {
 				request.Header.Add("Authorization", value)
 			}
-			response := httptest.NewRecorder()
+			response := authRecorder()
 			handler.ServeHTTP(response, request)
 			if tt.allowed {
-				if called != 1 || response.Code != http.StatusNoContent {
+				if called != 1 || response.Code != http.StatusNoContent || rejected.calls != 0 {
 					t.Fatal("valid token rejected")
 				}
 				return
 			}
-			if called != 0 || response.Code != http.StatusUnauthorized || response.Header().Get("WWW-Authenticate") != "Bearer" {
-				t.Fatalf("calls=%d status=%d", called, response.Code)
+			if called != 0 {
+				t.Fatal("invalid credentials reached protected handler")
 			}
-			if response.Header().Get("Content-Type") != "application/json" || !strings.Contains(response.Body.String(), "UNAUTHORIZED") ||
-				strings.Contains(response.Body.String(), secret) || strings.Contains(response.Body.String(), "rejected-secret") {
-				t.Fatal("unsafe or invalid authentication error response")
-			}
+			rejected.check(t, response, request, http.StatusUnauthorized, "UNAUTHORIZED", "Authentication required", "Bearer")
 		})
 	}
 }
@@ -77,18 +75,17 @@ func TestBearerRejectsDuplicateCaseVariants(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	var rejected rejection
 	handler, err := in.Wrap(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
 		t.Fatal("duplicate header reached protected handler")
-	}))
+	}), rejected.record)
 	if err != nil {
 		t.Fatal(err)
 	}
 	req := httptest.NewRequest("GET", "/v1/status", nil)
 	req.Header.Set("Authorization", "Bearer marker")
 	req.Header["authorization"] = []string{"Bearer marker"}
-	rec := httptest.NewRecorder()
+	rec := authRecorder()
 	handler.ServeHTTP(rec, req)
-	if rec.Code != http.StatusUnauthorized {
-		t.Fatal("duplicate header accepted")
-	}
+	rejected.check(t, rec, req, http.StatusUnauthorized, "UNAUTHORIZED", "Authentication required", "Bearer")
 }

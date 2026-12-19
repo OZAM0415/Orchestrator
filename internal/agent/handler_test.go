@@ -1,7 +1,9 @@
 package agent
 
 import (
+	"bytes"
 	"encoding/json"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -17,7 +19,7 @@ func testStatusHandler(t *testing.T, mode httpauth.Mode, token string, provider 
 	if err != nil {
 		t.Fatal(err)
 	}
-	handler, err := NewHandler(in, provider, remote)
+	handler, err := NewHandler(in, provider, slog.New(slog.DiscardHandler), remote)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -137,18 +139,29 @@ func TestStatusNeedsProviderAndPolicy(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if handler, err := NewHandler(in, nil, false); err == nil || handler != nil {
+	if handler, err := NewHandler(in, nil, slog.Default(), false); err == nil || handler != nil {
 		t.Error("nil provider accepted")
 	}
-	if handler, err := NewHandler(httpauth.Inbound{}, newTestProvider(t, nil), false); err == nil || handler != nil {
+	if handler, err := NewHandler(in, newTestProvider(t, nil), nil, false); err == nil || handler != nil {
+		t.Error("nil logger accepted")
+	}
+	if handler, err := NewHandler(httpauth.Inbound{}, newTestProvider(t, nil), slog.Default(), false); err == nil || handler != nil {
 		t.Error("zero policy accepted")
 	}
 }
 
 func TestInvalidProviderReturnsSafeError(t *testing.T) {
 	invalid := newTestProvider(t, &testSource{availability: Availability{SlotsAvailable: 2}})
-	handler := testStatusHandler(t, httpauth.Bearer, "service-token", invalid, false)
-	rec := request(t, handler, "GET", "/v1/status", "Bearer service-token")
+	in, err := httpauth.NewInbound(httpauth.Bearer, "service-token")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var logs bytes.Buffer
+	handler, err := NewHandler(in, invalid, slog.New(slog.NewJSONHandler(&logs, nil)), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec := request(t, handler, "GET", "/v1/status?private-marker", "Bearer service-token")
 	var response struct {
 		Error struct{ Code string }
 	}
@@ -156,5 +169,11 @@ func TestInvalidProviderReturnsSafeError(t *testing.T) {
 		json.Unmarshal(rec.Body.Bytes(), &response) != nil || response.Error.Code != "INTERNAL_ERROR" ||
 		strings.Contains(rec.Body.String(), "service-token") || strings.Contains(rec.Body.String(), "slot") {
 		t.Errorf("expected safe JSON error, status = %d", rec.Code)
+	}
+	var entry struct{ Level, Event, Route string }
+	if json.Unmarshal(logs.Bytes(), &entry) != nil || entry.Level != "ERROR" || entry.Event != "status.failed" ||
+		entry.Route != "/v1/status" || strings.Contains(logs.String(), "service-token") ||
+		strings.Contains(logs.String(), "private-marker") || strings.Contains(logs.String(), "slot") {
+		t.Errorf("expected one safe diagnostic: %s", &logs)
 	}
 }

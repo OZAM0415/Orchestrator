@@ -4,7 +4,6 @@ package httpauth
 import (
 	"crypto/sha256"
 	"errors"
-	"io"
 	"net/http"
 	"strings"
 )
@@ -60,24 +59,30 @@ func NewInbound(mode Mode, token string) (Inbound, error) {
 
 func (p Inbound) Mode() Mode { return p.mode }
 
-// Wrap rejects unexpected credentials even when authentication is disabled.
-func (p Inbound) Wrap(next http.Handler) (http.Handler, error) {
+// RejectFunc writes one authentication failure using only the supplied public
+// status, code and message. The request may contain credentials.
+type RejectFunc func(w http.ResponseWriter, r *http.Request, status int, code, message string)
+
+// Wrap requires both handlers. A rejected request never reaches next, even
+// when writing the rejection fails.
+func (p Inbound) Wrap(next http.Handler, reject RejectFunc) (http.Handler, error) {
 	if next == nil {
 		return nil, errors.New("missing HTTP handler")
+	}
+	if reject == nil {
+		return nil, errors.New("missing authentication rejection function")
 	}
 	switch p.mode {
 	case None:
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if _, present := authorization(r.Header); present {
-				w.Header().Set("Content-Type", "application/json")
-				w.WriteHeader(http.StatusBadRequest)
-				_, _ = io.WriteString(w, `{"error":{"code":"UNEXPECTED_AUTHORIZATION","message":"Unexpected authorization header"}}`+"\n")
+				reject(w, r, http.StatusBadRequest, "UNEXPECTED_AUTHORIZATION", "Unexpected authorization header")
 				return
 			}
 			next.ServeHTTP(w, r)
 		}), nil
 	case Bearer:
-		return p.requireBearer(next), nil
+		return p.requireBearer(next, reject), nil
 	default:
 		return nil, errInvalidMode
 	}

@@ -7,6 +7,39 @@ import (
 	"testing"
 )
 
+// Capture the rejection without writing. Only the injected responder owns the body.
+type rejection struct {
+	calls                    int
+	w                        http.ResponseWriter
+	r                        *http.Request
+	status                   int
+	code, message, challenge string
+}
+
+func authRecorder() *httptest.ResponseRecorder {
+	w := httptest.NewRecorder()
+	w.Code = 0 // Detect even an accidental WriteHeader(200) before rejection.
+	return w
+}
+
+func (got *rejection) record(w http.ResponseWriter, r *http.Request, status int, code, message string) {
+	got.calls++
+	got.w, got.r = w, r
+	got.status, got.code, got.message = status, code, message
+	got.challenge = w.Header().Get("WWW-Authenticate")
+}
+
+func (got *rejection) check(t *testing.T, w *httptest.ResponseRecorder, r *http.Request, status int, code, message, challenge string) {
+	t.Helper()
+	if got.calls != 1 || got.w != w || got.r != r || got.status != status ||
+		got.code != code || got.message != message || got.challenge != challenge {
+		t.Fatal("incorrect rejection arguments or call count")
+	}
+	if w.Code != 0 || w.Body.Len() != 0 || w.Header().Get("Content-Type") != "" {
+		t.Fatal("authentication middleware wrote its own response")
+	}
+}
+
 func TestParseMode(t *testing.T) {
 	for _, value := range []string{"none", "bearer", "", "NONE", "Bearer", " none", "bearer ", "marker"} {
 		got, err := ParseMode(value)
@@ -32,7 +65,8 @@ func TestInvalidPolicies(t *testing.T) {
 		if err == nil || strings.Contains(err.Error(), "marker") || in.Mode() != "" {
 			t.Fatal("invalid inbound policy accepted or exposed")
 		}
-		if handler, err := in.Wrap(next); handler != nil || err == nil {
+		var rejected rejection
+		if handler, err := in.Wrap(next, rejected.record); handler != nil || err == nil {
 			t.Fatal("zero inbound policy bypassed authentication")
 		}
 		out, err := NewOutbound(tt.mode, tt.token)
@@ -52,10 +86,11 @@ func TestNoneRejectsAnyAuthorization(t *testing.T) {
 		t.Fatal("invalid none policy")
 	}
 	var calls int
+	var rejected rejection
 	handler, err := in.Wrap(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		calls++
 		w.WriteHeader(http.StatusNoContent)
-	}))
+	}), rejected.record)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -66,20 +101,20 @@ func TestNoneRejectsAnyAuthorization(t *testing.T) {
 		hasAuthorization := len(header) != 0
 		req := httptest.NewRequest("GET", "/v1/status", nil)
 		req.Header = header
-		rec := httptest.NewRecorder()
+		rec := authRecorder()
 		calls = 0
+		rejected = rejection{}
 		handler.ServeHTTP(rec, req)
 		if !hasAuthorization {
-			if rec.Code != http.StatusNoContent || calls != 1 {
+			if rec.Code != http.StatusNoContent || calls != 1 || rejected.calls != 0 {
 				t.Fatal("authorization-free request rejected")
 			}
 			continue
 		}
-		if rec.Code != http.StatusBadRequest || calls != 0 ||
-			rec.Header().Get("WWW-Authenticate") != "" || rec.Header().Get("Content-Type") != "application/json" ||
-			!strings.Contains(rec.Body.String(), "UNEXPECTED_AUTHORIZATION") || strings.Contains(rec.Body.String(), "marker") {
-			t.Fatal("unexpected authorization was accepted or exposed")
+		if calls != 0 {
+			t.Fatal("unexpected authorization reached protected handler")
 		}
+		rejected.check(t, rec, req, http.StatusBadRequest, "UNEXPECTED_AUTHORIZATION", "Unexpected authorization header", "")
 	}
 }
 
@@ -95,8 +130,13 @@ func TestOutboundAndInvalidRequests(t *testing.T) {
 		if err != nil || in.Mode() != tt.mode {
 			t.Fatal("unexpected inbound policy")
 		}
-		if handler, err := in.Wrap(nil); err == nil || handler != nil {
+		var rejected rejection
+		if handler, err := in.Wrap(nil, rejected.record); err == nil || handler != nil {
 			t.Fatal("missing handler accepted")
+		}
+		next := http.HandlerFunc(func(http.ResponseWriter, *http.Request) { t.Fatal("unexpected call") })
+		if handler, err := in.Wrap(next, nil); err == nil || handler != nil {
+			t.Fatal("missing rejection function accepted")
 		}
 		out, err := NewOutbound(tt.mode, tt.token)
 		if err != nil || out.Mode() != tt.mode {
